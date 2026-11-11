@@ -18,16 +18,20 @@ import time
 from collections.abc import Awaitable, Callable
 from datetime import datetime, timezone
 
-from planta_contrato import EstadoSistema, NotaRecorrida, Topicos
+from planta_contrato import EstadoSistema, NotaRecorrida, RespuestaOperador, Topicos
 
 from .config import Config, config
 from .dominio.equipos import CatalogoEquipos
 from .integraciones.api_planta import ApiPlanta
 from .integraciones.enlace import MonitorEnlace
 from .integraciones.mqtt import BusPlanta
+from .llm.cliente import ClienteLLM
 from .persistencia.db import Db
+from .persistencia.partes import RepoPartes
 from .procesamiento.entrada import Despachador, IngestaSensores
+from .procesamiento.historial import Historial
 from .procesamiento.notas import ProcesadorNotas
+from .procesamiento.parte import AgenteParte, ConfigParte
 from .procesamiento.stt import Transcriptor
 
 log = logging.getLogger("sistema")
@@ -45,6 +49,10 @@ class Agente:
         self.stt = Transcriptor(cfg.stt_modelo, cfg.stt_dir, cfg.stt_hilos, cfg.stt_beam)
         self.db: Db | None = None
         self.procesador: ProcesadorNotas | None = None
+        self.parte: AgenteParte | None = None
+        # LLM local: respaldo de las reglas del parte. Sin LLM_URL el parte va solo por reglas.
+        self.llm = (ClienteLLM(cfg.llm_url, cfg.llm_modelo, cfg.llm_timeout_s, cfg.llm_max_tokens_respuesta)
+                    if cfg.llm_url else None)
         self.listo = asyncio.Event()
         self._pendientes = 0
 
@@ -105,20 +113,36 @@ class Agente:
         await asyncio.gather(self._preparar_db(), asyncio.to_thread(self.stt.cargar))
         catalogo = await self._catalogo()
         assert self.db is not None
+        repo = RepoPartes(self.db.pool)
+        if self.llm is not None:
+            self.llm.registrar = repo.registrar_llamada
+        c = self.cfg
+        self.parte = AgenteParte(
+            repo, self.api, self.bus, catalogo, Historial(self.api, c.historial_dias), self.llm,
+            ConfigParte(max_preguntas=c.parte_max_preguntas, max_borradores=c.parte_max_borradores,
+                        max_no_entendidos=c.parte_max_no_entendidos, espera_planta_s=c.parte_espera_planta_s,
+                        espera_real_min_s=c.parte_espera_real_min_s, timeout_s=c.parte_timeout_s,
+                        llm_max_llamadas=c.llm_max_llamadas_por_nota, llm_max_tokens=c.llm_max_tokens_por_nota,
+                        historial_dias=c.historial_dias),
+            stt=self.stt, reloj=lambda: self.bus.ultimo_ts_planta)
         self.procesador = ProcesadorNotas(self.db, self.api, self.stt, self.bus, catalogo,
-                                          self.cfg.seguridad_objetivo_s)
+                                          self.cfg.seguridad_objetivo_s, al_procesar=self.parte.encolar)
         for p in await self.db.publicaciones_pendientes():
             await self.bus.reencolar(p["clave"], p["topico"], _json(p["payload"]))
         await self.procesador.reanudar()
+        await self.parte.reanudar()
 
-        # Entrada: registro de todo lo que llega y reparto por tipo. Respuestas, cierres y energía quedan
-        # registrados; sus manejadores llegan con el agente de voz (P1) y la E2.
-        procesador = self.procesador
+        # Entrada: registro de todo lo que llega y reparto por tipo. Cierres y energía quedan registrados; sus
+        # manejadores llegan en la E2. Los manejadores solo encolan: la recepción no espera al procesamiento.
+        procesador, parte = self.procesador, self.parte
         self.despachador = Despachador(self.bus.entrada, self.db)
         self.despachador.manejar(NotaRecorrida, lambda nota, rec: procesador.recibir(nota, rec.recibido_mono))
+        self.despachador.manejar(RespuestaOperador, lambda resp, rec: parte.recibir_respuesta(resp))
         self.ingesta = IngestaSensores(self.bus.sensores, self.db, self.cfg.sensores_lote_max,
                                        self.cfg.sensores_lote_espera_s)
         tareas += [_supervisada("notas", self.procesador.trabajar),
+                   _supervisada("parte", self.parte.trabajar),
+                   _supervisada("parte-vigilar", self.parte.vigilar),
                    _supervisada("despachar", self.despachador.correr),
                    _supervisada("sensores", self.ingesta.correr)]
         self.listo.set()
@@ -129,6 +153,8 @@ class Agente:
             for t in tareas:
                 t.cancel()
             await self.api.cerrar()
+            if self.llm is not None:
+                await self.llm.cerrar()
             if self.db:
                 await self.db.cerrar()
 

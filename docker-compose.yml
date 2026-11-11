@@ -5,8 +5,8 @@
 #
 # Todos los servicios corren en la PC de planta: solo en planta-lan, con la etiqueta academia.planta=pc
 # (se apagan de golpe en el corte de luz) y, entre todos, dentro de 4 CPU y 8 GB.
-# Presupuesto actual (P0): agente 1.75 CPU / 2.25 GB + db 0.5 CPU / 1 GB = 2.25 CPU / 3.25 GB.
-# Quedan 1.75 CPU / 4.75 GB para el LLM local y el servidor MCP (P1/P3).
+# Presupuesto: agente 1.75 CPU / 2.25 GB + db 0.5 CPU / 1 GB + llm 1.25 CPU / 3 GB = 3.5 CPU / 6.25 GB.
+# Quedan 0.5 CPU / 1.75 GB para el servidor MCP (P3).
 
 name: sistema-pia3
 
@@ -63,13 +63,34 @@ services:
       DATABASE_URL: postgresql://${POSTGRES_USER:-sistema}:${POSTGRES_PASSWORD:-sistema}@db:5432/${POSTGRES_DB:-sistema}
       STT_HILOS: ${STT_HILOS:-2}
       ENLACE_SONDA_URL: ${ENLACE_SONDA_URL:-https://integrate.api.nvidia.com/v1/models}
+      LLM_URL: http://llm:11434/v1
+      LLM_MODELO: ${LLM_MODELO:-qwen2.5:1.5b-instruct}
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    # El LLM no es dependencia dura: si no está, el parte sigue por reglas.
     depends_on:
       db:
         condition: service_healthy
     deploy:
       resources:
         limits: {cpus: "1.75", memory: 2304m}
+
+  llm:
+    <<: *planta
+    build:
+      context: .
+      dockerfile: docker/llm.Dockerfile
+      args:
+        LLM_MODELO: ${LLM_MODELO:-qwen2.5:1.5b-instruct}
+    environment:
+      <<: *proxy
+    healthcheck:
+      test: ["CMD", "ollama", "list"]
+      interval: 10s
+      timeout: 5s
+      retries: 30
+    deploy:
+      resources:
+        limits: {cpus: "1.25", memory: 3g}
 
 networks:
   planta-lan:

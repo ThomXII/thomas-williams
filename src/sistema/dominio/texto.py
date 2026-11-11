@@ -16,6 +16,19 @@ def normalizar(texto: str | None) -> str:
     return _ESPACIOS.sub(" ", t).strip()
 
 
+_NO_FRASE = re.compile(r"[^a-z0-9ñ/\-\s.,;:!?]")
+
+
+def normalizar_frase(texto: str | None) -> str:
+    """Como `normalizar`, pero conserva la puntuación (separa oraciones y cláusulas) y las cifras con separador
+    ("1,8", "1.640"). Es la entrada del extractor del parte."""
+    t = (texto or "").lower().replace("°c", " grados ").replace("°", " grados ").replace("¿", " ").replace("¡", " ")
+    t = unicodedata.normalize("NFKD", t)
+    t = "".join(c for c in t if not unicodedata.combining(c))
+    t = _NO_FRASE.sub(" ", t)
+    return _ESPACIOS.sub(" ", t).strip()
+
+
 def oraciones(texto: str | None) -> list[str]:
     """Corta en oraciones (antes de normalizar, porque la puntuación se pierde)."""
     partes = re.split(r"(?<=[.!?;])\s+|\n+", texto or "")

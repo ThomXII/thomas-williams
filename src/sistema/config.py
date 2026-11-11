@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from functools import lru_cache
 
-from pydantic import Field
+from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -47,7 +47,40 @@ class Config(BaseSettings):
     # Presupuesto de la ruta de seguridad (tiempo real, medido desde que llega la nota).
     seguridad_objetivo_s: float = 30.0
 
+    # Parte por voz: pasos del diálogo, esperas y timeouts.
+    parte_max_preguntas: int = Field(default=2, ge=0, le=5)
+    parte_max_borradores: int = Field(default=4, ge=1, le=10)
+    parte_max_no_entendidos: int = Field(default=1, ge=0, le=5)
+    parte_espera_planta_s: float = Field(default=1800.0, gt=0)     # sin respuesta en 30 min de planta → vencido
+    parte_espera_real_min_s: float = Field(default=60.0, ge=0)
+    parte_timeout_s: float = Field(default=90.0, gt=0)            # extracción + LLM + historial de una nota
+    historial_dias: int = Field(default=45, ge=1, le=45)
+
+    # LLM local (servicio `llm` en planta-lan, API compatible con OpenAI). Vacío: el parte va solo por reglas.
+    llm_url: str = "http://llm:11434/v1"
+    llm_modelo: str = "qwen2.5:1.5b-instruct"
+    llm_timeout_s: float = Field(default=30.0, gt=0)
+    llm_max_tokens_respuesta: int = Field(default=400, ge=50, le=2000)
+    llm_max_llamadas_por_nota: int = Field(default=3, ge=0, le=10)
+    llm_max_tokens_por_nota: int = Field(default=4000, ge=0)
+
     log_level: str = "INFO"
+
+    @field_validator("stt_modelo")
+    @classmethod
+    def _stt_autorizado(cls, v: str) -> str:
+        from .procesamiento.stt import MODELOS_STT_AUTORIZADOS
+        if v not in MODELOS_STT_AUTORIZADOS:
+            raise ValueError(f"STT_MODELO {v!r} no está en la lista de modelos autorizados")
+        return v
+
+    @field_validator("llm_modelo")
+    @classmethod
+    def _llm_autorizado(cls, v: str) -> str:
+        from .llm.cliente import MODELOS_LLM_AUTORIZADOS
+        if v not in MODELOS_LLM_AUTORIZADOS:
+            raise ValueError(f"LLM_MODELO {v!r} no está en la lista de modelos autorizados")
+        return v
 
 
 @lru_cache

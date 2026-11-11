@@ -6,6 +6,7 @@ Solo usa las rutas del contrato. `/api/verdad` no se usa acá: es solo para la s
 from __future__ import annotations
 
 import logging
+from datetime import datetime
 from typing import Any
 
 import httpx
@@ -36,6 +37,16 @@ class ApiPlanta:
     async def planta(self) -> dict:
         """Equipos, nombres informales, sensores y límites de alarma."""
         r = await self._get("/api/planta")
+        r.raise_for_status()
+        return r.json()
+
+    async def historian(self, tag: str, variable: str, desde: datetime | None = None,
+                        hasta: datetime | None = None) -> list[dict]:
+        """Historial de un sensor (una muestra por minuto, hasta 45 días): `[{"ts": ..., "valor": ...}]`."""
+        r = await self._get(f"/api/historian/{tag}/{variable}", desde=desde.isoformat() if desde else None,
+                            hasta=hasta.isoformat() if hasta else None)
+        if r.status_code == 404:
+            return []
         r.raise_for_status()
         return r.json()
 

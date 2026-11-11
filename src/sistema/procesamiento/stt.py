@@ -15,6 +15,9 @@ from dataclasses import dataclass
 
 log = logging.getLogger(__name__)
 
+# Lista cerrada de modelos de transcripción: faster-whisper, pesos abiertos, corren en CPU dentro de la PC de planta.
+MODELOS_STT_AUTORIZADOS = frozenset({"tiny", "base", "small", "medium"})
+
 # Vocabulario de planta para sesgar la decodificación (nombres de equipos, unidades y jerga de recorrida).
 PROMPT_PLANTA = (
     "Recorrida de la planta de inyección. La uno, la dos, la tres, la del medio, la de reserva. "
@@ -34,6 +37,8 @@ class Transcripcion:
 
 class Transcriptor:
     def __init__(self, modelo: str = "small", directorio: str | None = None, hilos: int = 2, beam: int = 1):
+        if modelo not in MODELOS_STT_AUTORIZADOS:
+            raise ValueError(f"Modelo STT no autorizado: {modelo!r} (autorizados: {sorted(MODELOS_STT_AUTORIZADOS)})")
         self.nombre, self.directorio, self.hilos, self.beam = modelo, directorio, hilos, beam
         self._modelo = None
         self._lock = threading.Lock()

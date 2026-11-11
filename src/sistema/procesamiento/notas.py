@@ -1,15 +1,17 @@
 """Pipeline de una nota de recorrida (P0): persistir → bajar audio → transcribir → detector de seguridad → alerta.
 
-La alerta se decide antes que cualquier otra cosa que se haga con la nota (la extracción del parte con LLM entra
-en P1 y corre en otro trabajador): el presupuesto es de 30 s reales desde que la planta publica la nota.
+La alerta se decide antes que cualquier otra cosa que se haga con la nota (el parte por voz, `procesamiento/parte.py`,
+corre después en otro trabajador): el presupuesto es de 30 s reales desde que la planta publica la nota.
 Todo es idempotente: una nota repetida o retomada después de un reinicio no duplica nada.
 """
 
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import logging
 import time
+from collections.abc import Awaitable, Callable
 
 from planta_contrato import NotaRecorrida, Topicos
 
@@ -29,10 +31,13 @@ MAX_INTENTOS = 3
 
 class ProcesadorNotas:
     def __init__(self, db: Db, api: ApiPlanta, stt: Transcriptor, bus: BusPlanta,
-                 equipos: CatalogoEquipos | None = None, objetivo_s: float = 30.0):
+                 equipos: CatalogoEquipos | None = None, objetivo_s: float = 30.0,
+                 al_procesar: Callable[[str], Awaitable[None]] | None = None):
         self.db, self.api, self.stt, self.bus = db, api, stt, bus
         self.equipos = equipos
         self.objetivo_s = objetivo_s
+        # Lo que sigue con la nota ya transcripta (el parte por voz), en su propio trabajador.
+        self.al_procesar = al_procesar
         self.cola: asyncio.Queue[tuple[str, float]] = asyncio.Queue()
         self._notas: dict[str, NotaRecorrida] = {}
 
@@ -90,7 +95,8 @@ class ProcesadorNotas:
                 tr = await self.stt.transcribir(audio)
                 texto = tr.texto
                 await self.db.actualizar_nota(nota_id, estado="transcripta", transcripcion=texto,
-                                              stt_modelo=tr.modelo, t_descarga_ms=t_descarga, t_stt_ms=tr.ms)
+                                              stt_modelo=tr.modelo, t_descarga_ms=t_descarga, t_stt_ms=tr.ms,
+                                              audio_bytes=len(audio), audio_sha256=hashlib.sha256(audio).hexdigest())
                 log.info("Nota %s transcripta en %d ms (audio %.1f s): %s", nota_id, tr.ms, tr.duracion_audio_s,
                          texto)
 
@@ -112,5 +118,7 @@ class ProcesadorNotas:
             log.log(nivel, "ALERTA %s en nota %s (%s) encolada a los %.1f s", evento.id, nota_id,
                     ",".join(d.codigo for d in detecciones), t_alerta / 1000)
 
-        # P1: acá sigue la extracción del parte (en su propio trabajador).
         await self.db.actualizar_nota(nota_id, estado="procesada")
+        # El parte por voz sigue en su propio trabajador: la seguridad no espera al diálogo con el operador.
+        if self.al_procesar is not None:
+            await self.al_procesar(nota_id)

@@ -19,5 +19,17 @@ def tablet_borrador(nota_id: str, intento: int) -> str:
     return f"MT-{nota_id}-B{intento}"
 
 
+def tablet_pregunta(nota_id: str, n: int) -> str:
+    return f"MT-{nota_id}-P{n}"
+
+
+def tablet_parte_cierre(nota_id: str, confirmado: bool) -> str:
+    return f"MT-{nota_id}-{'OK' if confirmado else 'SC'}"
+
+
+def parte(nota_id: str) -> str:
+    return f"PARTE-{nota_id}"
+
+
 def clave_publicacion(topico: str, mensaje_id: str, variante: str = "") -> str:
     return f"{topico}|{mensaje_id}|{variante}" if variante else f"{topico}|{mensaje_id}"

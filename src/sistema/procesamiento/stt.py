@@ -1,0 +1,67 @@
+"""Transcripción local con faster-whisper (CTranslate2, int8, CPU). Sin red: los pesos vienen en la imagen.
+
+Un solo modelo cargado y una transcripción a la vez (lock): en 4 núcleos compartidos, paralelizar empeora la
+latencia de cada nota, y la de seguridad es la que importa.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import io
+import logging
+import threading
+import time
+from dataclasses import dataclass
+
+log = logging.getLogger(__name__)
+
+# Vocabulario de planta para sesgar la decodificación (nombres de equipos, unidades y jerga de recorrida).
+PROMPT_PLANTA = (
+    "Recorrida de la planta de inyección. La uno, la dos, la tres, la del medio, la de reserva. "
+    "El filtro A, el filtro B, el primario, el secundario, el pulmón, el caudalímetro. "
+    "Presión de descarga en kilos, psi o bar; diferencial de uno ocho; empaquetadura, goteo, rodamiento, "
+    "visor de aceite, correas, acople, la pistola."
+)
+
+
+@dataclass(frozen=True)
+class Transcripcion:
+    texto: str
+    ms: int
+    duracion_audio_s: float
+    modelo: str
+
+
+class Transcriptor:
+    def __init__(self, modelo: str = "small", directorio: str | None = None, hilos: int = 2, beam: int = 1):
+        self.nombre, self.directorio, self.hilos, self.beam = modelo, directorio, hilos, beam
+        self._modelo = None
+        self._lock = threading.Lock()
+
+    @property
+    def listo(self) -> bool:
+        return self._modelo is not None
+
+    def cargar(self) -> None:
+        from faster_whisper import WhisperModel  # import diferido: los tests no necesitan CTranslate2
+
+        t0 = time.monotonic()
+        self._modelo = WhisperModel(self.nombre, device="cpu", compute_type="int8", cpu_threads=self.hilos,
+                                    download_root=self.directorio, local_files_only=self.directorio is not None)
+        log.info("STT %s cargado en %.1f s", self.nombre, time.monotonic() - t0)
+
+    def _transcribir(self, audio: bytes) -> Transcripcion:
+        if self._modelo is None:
+            self.cargar()
+        with self._lock:
+            t0 = time.monotonic()
+            segmentos, info = self._modelo.transcribe(
+                io.BytesIO(audio), language="es", task="transcribe", beam_size=self.beam,
+                initial_prompt=PROMPT_PLANTA, condition_on_previous_text=False, vad_filter=False,
+                temperature=0.0)
+            texto = " ".join(s.text.strip() for s in segmentos).strip()
+            ms = int((time.monotonic() - t0) * 1000)
+        return Transcripcion(texto, ms, float(getattr(info, "duration", 0.0)), self.nombre)
+
+    async def transcribir(self, audio: bytes) -> Transcripcion:
+        return await asyncio.to_thread(self._transcribir, audio)

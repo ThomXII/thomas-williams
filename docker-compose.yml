@@ -1,0 +1,79 @@
+# Sistema de planta PIA-3 · Academia Novit 2026
+#
+# Se levanta al lado de la planta (que crea la red planta-lan):
+#   docker compose up -d --build
+#
+# Todos los servicios corren en la PC de planta: solo en planta-lan, con la etiqueta academia.planta=pc
+# (se apagan de golpe en el corte de luz) y, entre todos, dentro de 4 CPU y 8 GB.
+# Presupuesto actual (P0): agente 1.75 CPU / 2.25 GB + db 0.5 CPU / 1 GB = 2.25 CPU / 3.25 GB.
+# Quedan 1.75 CPU / 4.75 GB para el LLM local y el servidor MCP (P1/P3).
+
+name: sistema-pia3
+
+x-planta: &planta
+  networks: [planta-lan]
+  labels:
+    academia.planta: pc
+  restart: unless-stopped
+  logging:
+    driver: json-file
+    options: {max-size: "10m", max-file: "3"}
+
+x-proxy: &proxy
+  HTTP_PROXY: http://enlace:3128
+  HTTPS_PROXY: http://enlace:3128
+  http_proxy: http://enlace:3128
+  https_proxy: http://enlace:3128
+  # Los servicios propios de la planta no pasan por el enlace: si no, se caen con él.
+  NO_PROXY: broker,sim,localhost,127.0.0.1,db,llm,mcp-datos
+  no_proxy: broker,sim,localhost,127.0.0.1,db,llm,mcp-datos
+
+services:
+  db:
+    <<: *planta
+    image: pgvector/pgvector:pg16
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-sistema}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-sistema}
+      POSTGRES_DB: ${POSTGRES_DB:-sistema}
+    command: ["postgres", "-c", "shared_buffers=128MB", "-c", "max_connections=30", "-c", "synchronous_commit=on"]
+    volumes:
+      - db-datos:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 3s
+      timeout: 3s
+      retries: 40
+    deploy:
+      resources:
+        limits: {cpus: "0.5", memory: 1g}
+
+  agente:
+    <<: *planta
+    build:
+      context: .
+      dockerfile: docker/agente.Dockerfile
+      args:
+        STT_MODELO: ${STT_MODELO:-small}
+    environment:
+      <<: *proxy
+      SISTEMA_NOMBRE: ${SISTEMA_NOMBRE:-sistema-pia3}
+      MQTT_HOST: broker
+      PLANTA_URL: http://sim:8100
+      DATABASE_URL: postgresql://${POSTGRES_USER:-sistema}:${POSTGRES_PASSWORD:-sistema}@db:5432/${POSTGRES_DB:-sistema}
+      STT_HILOS: ${STT_HILOS:-2}
+      ENLACE_SONDA_URL: ${ENLACE_SONDA_URL:-https://integrate.api.nvidia.com/v1/models}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    depends_on:
+      db:
+        condition: service_healthy
+    deploy:
+      resources:
+        limits: {cpus: "1.75", memory: 2304m}
+
+networks:
+  planta-lan:
+    external: true
+
+volumes:
+  db-datos:

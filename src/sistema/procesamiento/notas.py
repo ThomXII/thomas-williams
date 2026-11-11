@@ -1,0 +1,116 @@
+"""Pipeline de una nota de recorrida (P0): persistir → bajar audio → transcribir → detector de seguridad → alerta.
+
+La alerta se decide antes que cualquier otra cosa que se haga con la nota (la extracción del parte con LLM entra
+en P1 y corre en otro trabajador): el presupuesto es de 30 s reales desde que la planta publica la nota.
+Todo es idempotente: una nota repetida o retomada después de un reinicio no duplica nada.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+import time
+
+from planta_contrato import NotaRecorrida, Topicos
+
+from ..dominio import ids
+from ..dominio.equipos import CatalogoEquipos
+from ..dominio.seguridad import detectar
+from ..integraciones.api_planta import ApiPlanta
+from ..integraciones.mqtt import BusPlanta
+from ..persistencia.db import Db
+from .alerta import armar_alerta
+from .stt import Transcriptor
+
+log = logging.getLogger(__name__)
+
+MAX_INTENTOS = 3
+
+
+class ProcesadorNotas:
+    def __init__(self, db: Db, api: ApiPlanta, stt: Transcriptor, bus: BusPlanta,
+                 equipos: CatalogoEquipos | None = None, objetivo_s: float = 30.0):
+        self.db, self.api, self.stt, self.bus = db, api, stt, bus
+        self.equipos = equipos
+        self.objetivo_s = objetivo_s
+        self.cola: asyncio.Queue[tuple[str, float]] = asyncio.Queue()
+        self._notas: dict[str, NotaRecorrida] = {}
+
+    async def recibir(self, nota: NotaRecorrida, t_llegada: float | None = None) -> None:
+        t0 = t_llegada if t_llegada is not None else time.monotonic()
+        nueva = await self.db.guardar_nota(nota)
+        if not nueva:
+            log.info("Nota %s repetida: se ignora", nota.id)
+            return
+        self._notas[nota.id] = nota
+        log.info("Nota %s recibida (ts planta %s)", nota.id, nota.ts.isoformat())
+        await self.cola.put((nota.id, t0))
+
+    async def reanudar(self) -> None:
+        """Después de un reinicio: retoma las notas que quedaron a medio procesar."""
+        for fila in await self.db.notas_sin_terminar():
+            await self.cola.put((fila["id"], time.monotonic()))
+
+    async def trabajar(self) -> None:
+        while True:
+            nota_id, t0 = await self.cola.get()
+            try:
+                await self.procesar(nota_id, t0)
+            except Exception as e:  # noqa: BLE001 - una nota mala no frena a las demás
+                log.exception("Error procesando %s", nota_id)
+                fila = await self.db.nota(nota_id)
+                intentos = (fila or {}).get("intentos", 0) + 1
+                await self.db.actualizar_nota(nota_id, intentos=intentos, error=str(e)[:500],
+                                              **({"estado": "error"} if intentos >= MAX_INTENTOS else {}))
+                if intentos < MAX_INTENTOS:
+                    await asyncio.sleep(1)
+                    await self.cola.put((nota_id, t0))
+
+    async def _nota(self, nota_id: str, fila: dict) -> NotaRecorrida:
+        if nota_id in self._notas:
+            return self._notas[nota_id]
+        return NotaRecorrida(id=fila["id"], ts=fila["ts"], operador=fila["operador"], audio_url=fila["audio_url"],
+                             fotos=fila["fotos"], recorrida_id=fila["recorrida_id"])
+
+    async def procesar(self, nota_id: str, t0: float) -> None:
+        fila = await self.db.nota(nota_id)
+        if fila is None or fila["estado"] in ("procesada", "error"):
+            return
+        nota = await self._nota(nota_id, fila)
+
+        texto = fila["transcripcion"]
+        if fila["estado"] == "recibida":
+            if not nota.audio_url:
+                texto = ""
+                await self.db.actualizar_nota(nota_id, estado="transcripta", transcripcion="")
+            else:
+                td = time.monotonic()
+                audio = await self.api.descargar(nota.audio_url)
+                t_descarga = int((time.monotonic() - td) * 1000)
+                tr = await self.stt.transcribir(audio)
+                texto = tr.texto
+                await self.db.actualizar_nota(nota_id, estado="transcripta", transcripcion=texto,
+                                              stt_modelo=tr.modelo, t_descarga_ms=t_descarga, t_stt_ms=tr.ms)
+                log.info("Nota %s transcripta en %d ms (audio %.1f s): %s", nota_id, tr.ms, tr.duracion_audio_s,
+                         texto)
+
+        # Detector de seguridad: código determinista, sin LLM ni nube.
+        detecciones = detectar(texto)
+        if detecciones:
+            mencionados = self.equipos.mencionados(texto) if self.equipos else []
+            equipo = mencionados[0] if mencionados else None
+            evento, aviso = armar_alerta(nota, detecciones, equipo)
+            # Primero el aviso al operador, después el evento: lo urgente es que se aleje y avise por radio.
+            await self.bus.publicar(Topicos.TABLET, aviso, clave=ids.clave_publicacion(Topicos.TABLET, aviso.id))
+            await self.bus.publicar(Topicos.EVENTOS, evento, clave=ids.clave_publicacion(Topicos.EVENTOS, evento.id))
+            await self.db.guardar_evento(evento, {"detecciones": [d.__dict__ for d in detecciones],
+                                                  "transcripcion": texto, "fotos": nota.fotos})
+            t_alerta = int((time.monotonic() - t0) * 1000)
+            await self.db.actualizar_nota(nota_id, seguridad_codigo=",".join(d.codigo for d in detecciones),
+                                          seguridad_evidencia=detecciones[0].evidencia, t_alerta_ms=t_alerta)
+            nivel = logging.WARNING if t_alerta / 1000 > self.objetivo_s else logging.INFO
+            log.log(nivel, "ALERTA %s en nota %s (%s) encolada a los %.1f s", evento.id, nota_id,
+                    ",".join(d.codigo for d in detecciones), t_alerta / 1000)
+
+        # P1: acá sigue la extracción del parte (en su propio trabajador).
+        await self.db.actualizar_nota(nota_id, estado="procesada")

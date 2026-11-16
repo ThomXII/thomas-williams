@@ -60,19 +60,21 @@ class ConfigParte:
 
 
 Reloj = Callable[[], datetime | None]
+AlCerrar = Callable[[str, datetime, list[Fila], bool, list[str]], Awaitable[None]]
 
 
 class AgenteParte:
     def __init__(self, repo, api, bus, catalogo: CatalogoEquipos | None, historial: Historial | None = None,
                  llm: ClienteLLM | None = None, cfg: ConfigParte | None = None, stt=None, reloj: Reloj | None = None,
-                 al_confirmar: Callable[[str], Awaitable[None]] | None = None):
+                 al_cerrar: AlCerrar | None = None):
         self.repo, self.api, self.bus = repo, api, bus
         self.cfg = cfg or ConfigParte()
         self._catalogo = catalogo
         self.historial = historial or Historial(api, self.cfg.historial_dias)
         self.llm, self.stt = llm, stt
         self.reloj = reloj or (lambda: getattr(bus, "ultimo_ts_planta", None))
-        self.al_confirmar = al_confirmar
+        # Lo que sigue al cerrar un parte (la detección en planta): confirmado o sin confirmar, con sus filas.
+        self.al_cerrar = al_cerrar
         self.cola: asyncio.Queue[tuple[str, object]] = asyncio.Queue()
         self._t0: dict[str, float] = {}           # nota → momento en que se encoló (latencia real)
         self._intentos: dict[str, int] = {}
@@ -102,36 +104,42 @@ class AgenteParte:
     async def trabajar(self) -> None:
         while True:
             tipo, dato = await self.cola.get()
-            try:
-                if tipo == "nota":
-                    await self.procesar_nota(str(dato))
-                elif tipo == "respuesta":
-                    await self.procesar_respuesta(dato)  # type: ignore[arg-type]
-                elif tipo == "vencido":
-                    await self.procesar_vencido(str(dato))
-            except Exception as e:  # noqa: BLE001 - un evento malo no frena a los demás
-                log.exception("Error en el parte (%s %s)", tipo, getattr(dato, "id", dato))
-                if tipo == "nota":
-                    await self._reintentar(str(dato), e)
-            finally:
-                if tipo == "vencido":
-                    self._venciendo.discard(str(dato))
+            await self.manejar(tipo, dato)
+
+    async def manejar(self, tipo: str, dato: object) -> None:
+        try:
+            if tipo == "nota":
+                await self.procesar_nota(str(dato))
+            elif tipo == "respuesta":
+                await self.procesar_respuesta(dato)  # type: ignore[arg-type]
+            elif tipo == "vencido":
+                await self.procesar_vencido(str(dato))
+        except Exception as e:  # noqa: BLE001 - un evento malo no frena a los demás
+            log.exception("Error en el parte (%s %s)", tipo, getattr(dato, "id", dato))
+            if tipo == "nota":
+                await self._reintentar(str(dato), e)
+        finally:
+            if tipo == "vencido":
+                self._venciendo.discard(str(dato))
 
     async def vigilar(self) -> None:
         """Vence las preguntas y borradores sin respuesta (en tiempo de planta, con un mínimo real)."""
         while True:
             await asyncio.sleep(self.cfg.vigilancia_s)
-            ahora = self.reloj()
-            if ahora is None:
+            await self.revisar_vencidos()
+
+    async def revisar_vencidos(self) -> None:
+        ahora = self.reloj()
+        if ahora is None:
+            return
+        real = datetime.now(timezone.utc)
+        for m in await self.repo.mensajes_esperando():
+            if m["mensaje_id"] in self._venciendo:
                 continue
-            real = datetime.now(timezone.utc)
-            for m in await self.repo.mensajes_esperando():
-                if m["mensaje_id"] in self._venciendo:
-                    continue
-                if (ahora - m["ts"]).total_seconds() >= self.cfg.espera_planta_s and \
-                        (real - m["publicado_en"]).total_seconds() >= self.cfg.espera_real_min_s:
-                    self._venciendo.add(m["mensaje_id"])
-                    await self.cola.put(("vencido", m["mensaje_id"]))
+            if (ahora - m["ts"]).total_seconds() >= self.cfg.espera_planta_s and \
+                    (real - m["publicado_en"]).total_seconds() >= self.cfg.espera_real_min_s:
+                self._venciendo.add(m["mensaje_id"])
+                await self.cola.put(("vencido", m["mensaje_id"]))
 
     async def _reintentar(self, nota_id: str, error: Exception) -> None:
         n = self._intentos[nota_id] = self._intentos.get(nota_id, 0) + 1
@@ -424,11 +432,16 @@ class AgenteParte:
         await self.repo.guardar_mensaje(aviso)
         await self._publicar(aviso)
         log.info("Parte %s confirmado con %d filas (%s)", nota_id, len(filas), msg["mensaje_id"])
-        if self.al_confirmar is not None:
-            try:
-                await self.al_confirmar(nota_id)
-            except Exception:  # noqa: BLE001 - lo que siga (eventos, órdenes) no deshace el parte
-                log.exception("Error después de confirmar %s", nota_id)
+        await self._cerrado(nota_id, parte["ts"], filas, True, ext.fotos_sin_fila)
+
+    async def _cerrado(self, nota_id: str, ts: datetime, filas: list[Fila], confirmado: bool,
+                       fotos_sin_fila: list[str]) -> None:
+        if self.al_cerrar is None:
+            return
+        try:
+            await self.al_cerrar(nota_id, ts, filas, confirmado, fotos_sin_fila)
+        except Exception:  # noqa: BLE001 - lo que siga (eventos, órdenes) no deshace el parte
+            log.exception("Error después de cerrar el parte %s", nota_id)
 
     async def _sin_confirmar(self, parte: dict, motivo: str, ts: datetime) -> None:
         nota_id = parte["nota_id"]
@@ -442,6 +455,11 @@ class AgenteParte:
         await self.repo.guardar_mensaje(aviso)
         await self._publicar(aviso)
         log.warning("Parte %s sin confirmar: %s", nota_id, motivo)
+        # Lo que el operador dijo igual se evalúa (una pérdida informada no se pierde porque no confirmó): con el
+        # último borrador, o con lo extraído si no llegó a haber borrador. El evento dice que no está confirmado.
+        filas = [Fila.model_validate(f) for f in parte.get("filas") or []]
+        ext = Extraccion.model_validate(parte["extraccion"]) if parte.get("extraccion") else Extraccion()
+        await self._cerrado(nota_id, parte["ts"], unificar(filas or ext.filas), False, ext.fotos_sin_fila)
 
 
 # ---------------------------------------------------------------------------------------------- reglas puras

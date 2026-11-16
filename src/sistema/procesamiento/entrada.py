@@ -73,9 +73,12 @@ class Despachador:
 
 class IngestaSensores:
     def __init__(self, cola: asyncio.Queue, registro: RegistroEntradas, lote_max: int = 500,
-                 espera_max_s: float = 1.0, reintento_s: float = 2.0):
+                 espera_max_s: float = 1.0, reintento_s: float = 2.0,
+                 al_recibir: Callable[[list[BaseModel]], Awaitable[None]] | None = None):
         self.cola = cola
         self.registro = registro
+        # La detección ve cada lote antes de guardarlo: no depende de que la base responda.
+        self.al_recibir = al_recibir
         self.lote_max = lote_max
         self.espera_max_s = espera_max_s
         self.reintento_s = reintento_s
@@ -112,6 +115,11 @@ class IngestaSensores:
     async def correr(self) -> None:
         while True:
             lote = await self._juntar()
+            if self.al_recibir is not None:
+                try:
+                    await self.al_recibir([r.modelo for r in lote if r.valido])
+                except Exception:  # noqa: BLE001 - un error de detección no frena la ingesta
+                    log.exception("Error en la detección sobre un lote de sensores")
             while True:
                 try:
                     await self.guardar(lote)

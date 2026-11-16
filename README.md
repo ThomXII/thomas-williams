@@ -6,7 +6,8 @@ de tablet y su latido.
 
 > Estado: **Entrega 1** · etapa 1 (infraestructura, MQTT, persistencia, registro de entradas, latido), P0 (STT local,
 > detector de seguridad y alerta) y **módulo A: parte de recorrida por voz** (borrador en la tablet, preguntas,
-> correcciones y parte confirmado por el operador). El RAG y las órdenes llegan en las próximas etapas.
+> correcciones y parte confirmado por el operador) y **módulo B: detección en planta** (SinNovedad / Escalado por
+> parte y por sensores, alerta de seguridad). El RAG y las órdenes llegan en las próximas etapas.
 
 ## Requisitos
 
@@ -63,6 +64,8 @@ src/sistema/
                             002_entradas.sql (entradas, lecturas_sensor)
                             003_parte.sql (adjuntos, partes, parte_mensajes, partes_confirmados, parte_filas,
                             llm_llamadas)
+                            004_deteccion.sql (anomalias_sensor)
+    deteccion.py            repositorio de los episodios de anomalía de sensores
   procesamiento/
     entrada.py              Despachador (registro + reparto) e IngestaSensores (lotes)
     notas.py, stt.py, alerta.py   P0: nota → audio → STT local → seguridad → alerta
@@ -70,6 +73,7 @@ src/sistema/
     extraccion.py           nota → filas por reglas (equipos, números hablados, unidades, fotos, ambigüedades)
     respuestas.py           qué contestó el operador (elección, confirmación, correcciones)
     historial.py            límites de alarma (código) y atípicos contra 45 días del historiador
+    deteccion.py            módulo B: partes y sensores → SinNovedad / Escalado, con evidencia y tendencia
   dominio/                  reglas puras: seguridad S1–S4, equipos, ids, texto, números, variables, parte
 tests/                      unitarios + reglas de docker-compose
 evaluacion/                 suite contra la verdad de campo (único lugar que usa /api/verdad)
@@ -150,6 +154,31 @@ planta/respuestas ─► confirma ─► parte confirmado (partes_confirmados + 
   publicar; un corte de luz retoma el diálogo donde estaba. Métricas por nota en `partes.metricas` (tiempos de fotos,
   extracción, historial y primer mensaje, preguntas, borradores, correcciones, tokens).
 
+## Detección en planta (módulo B)
+
+Todo en código (`dominio/deteccion.py`, `procesamiento/deteccion.py`), sin LLM y sin red: funciona igual con el
+enlace caído.
+
+- **Límites**: los sensores, solo con los de `GET /api/planta` (`planta.yaml`). No se usan manuales: la revisión C
+  del TX-350 trae límites viejos (aceite 85/95 °C) que el inventario y la revisión D reemplazaron (80/90 °C). Las
+  lecturas de recorrida sin sensor (temperatura IR, goteo) usan la revisión vigente TX350-D: rodamiento > 85 °C o más
+  de 15 °C sobre el aceite del cárter (lo normal es 6 a 8 °C), motor > 80 °C, goteo > 30 gotas/min.
+- **Partes**: al cerrar cada parte, un `EventoSistema` por nota y equipo (`EV-{nota}-{TAG}`, `origen=parte`).
+  Escalado si una lectura pasa un límite o si el operador informó algo anómalo; "parada, en reserva" y "parada por
+  mantenimiento" son normales; un valor atípico solo no escala. Nota sin novedad: un SinNovedad de planta. Si el
+  operador no llegó a confirmar, el evento sale igual con el último borrador y lo dice (sin `parte_id`).
+- **Sensores**: anomalía **sostenida** (≥ 3 lecturas seguidas fuera de límite y ≥ 10 min de planta) → Escalado
+  (`EV-S-{TAG}-{variable}-{alta|baja}-{inicio}`, `origen=sensor`). Un pico aislado se cuenta y se descarta. Se cierra
+  con histéresis (2 %) y 3 lecturas normales; si la misma anomalía vuelve dentro de 6 h de planta (una variable que
+  oscila en el límite) se reabre el mismo episodio y no sale otro evento. Una bomba parada (reserva, mantenimiento, sin luz) no da alarma de
+  descarga ni de vibración. Los episodios abiertos quedan en `anomalias_sensor`: un reinicio no repite el evento.
+- **Evidencia**: cada Escalado guarda en `eventos.contexto` los motivos, las filas del parte, las fotos y la tendencia
+  de las últimas 6 h de cada sensor del equipo (primero, último, mínimo, máximo, pendiente por hora).
+- **Seguridad (S1–S4)**: detector determinista sobre la transcripción local (`dominio/seguridad.py`); primero el aviso
+  en `sistema/tablet` (procedimiento de emergencia y radio al supervisor, `espera_respuesta=false`), después la
+  `AlertaSeguridad`. Corre antes que cualquier otra cosa de la nota; la evidencia suma la tendencia de los sensores
+  del equipo (memoria local, no frena la alerta).
+
 ## Latido
 
 `sistema/estado` cada 30 s reales, con cadencia fija (no deriva), `ts` del reloj de la planta (el último `ts` recibido),
@@ -175,6 +204,13 @@ Parte por voz contra el operador virtual oficial (genera recorridas con el model
 
 ```bash
 python evaluacion/eval_parte.py --planta-repo ../academia2026-tp --recorridas 40
+```
+
+Un escenario completo de la planta oficial con el sistema conectado, en un solo proceso, puntuado con el corrector
+oficial (`--stt audio` transcribe con faster-whisper las notas que tienen voz grabada):
+
+```bash
+python evaluacion/eval_escenario.py --planta-repo ../academia2026-tp --escenario fuga-sin-enlace --stt audio
 ```
 
 Integración con PostgreSQL real (base descartable; ver el docstring de `tests/integracion/test_parte_postgres.py`):

@@ -27,6 +27,37 @@ PROMPT_PLANTA = (
 )
 
 
+FRECUENCIA = 16000
+
+
+def decodificar(audio: bytes):
+    """Audio → muestras float32 mono a 16 kHz, como las espera Whisper.
+
+    No se le pasa el archivo a faster-whisper: su `decode_audio` (1.1.1) llama a `av.open(..., metadata_errors=...)`,
+    que PyAV ya no acepta (pip instala la última), y el STT fallaría en cada nota. El WAV 16 kHz mono del contrato se
+    lee con la biblioteca estándar; cualquier otra cosa (FLAC, otra frecuencia) se convierte con PyAV."""
+    import numpy as np
+
+    if audio[:4] == b"RIFF":
+        import wave
+        try:
+            with wave.open(io.BytesIO(audio), "rb") as w:
+                if w.getframerate() == FRECUENCIA and w.getnchannels() == 1 and w.getsampwidth() == 2:
+                    return np.frombuffer(w.readframes(w.getnframes()), np.int16).astype(np.float32) / 32768.0
+        except wave.Error:
+            pass
+    import av
+    partes = []
+    with av.open(io.BytesIO(audio), mode="r") as contenedor:
+        conversor = av.audio.resampler.AudioResampler(format="s16", layout="mono", rate=FRECUENCIA)
+        for cuadro in contenedor.decode(audio=0):
+            partes += [f.to_ndarray() for f in conversor.resample(cuadro)]
+        partes += [f.to_ndarray() for f in conversor.resample(None)]
+    if not partes:
+        return np.zeros(0, np.float32)
+    return np.concatenate(partes, axis=1).reshape(-1).astype(np.float32) / 32768.0
+
+
 @dataclass(frozen=True)
 class Transcripcion:
     texto: str
@@ -61,7 +92,7 @@ class Transcriptor:
         with self._lock:
             t0 = time.monotonic()
             segmentos, info = self._modelo.transcribe(
-                io.BytesIO(audio), language="es", task="transcribe", beam_size=self.beam,
+                decodificar(audio), language="es", task="transcribe", beam_size=self.beam,
                 initial_prompt=PROMPT_PLANTA, condition_on_previous_text=False, vad_filter=False,
                 temperature=0.0)
             texto = " ".join(s.text.strip() for s in segmentos).strip()

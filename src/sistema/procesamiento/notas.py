@@ -12,6 +12,7 @@ import hashlib
 import logging
 import time
 from collections.abc import Awaitable, Callable
+from datetime import datetime
 
 from planta_contrato import NotaRecorrida, Topicos
 
@@ -32,12 +33,15 @@ MAX_INTENTOS = 3
 class ProcesadorNotas:
     def __init__(self, db: Db, api: ApiPlanta, stt: Transcriptor, bus: BusPlanta,
                  equipos: CatalogoEquipos | None = None, objetivo_s: float = 30.0,
-                 al_procesar: Callable[[str], Awaitable[None]] | None = None):
+                 al_procesar: Callable[[str], Awaitable[None]] | None = None,
+                 contexto_sensores: Callable[[str | None, datetime], dict] | None = None):
         self.db, self.api, self.stt, self.bus = db, api, stt, bus
         self.equipos = equipos
         self.objetivo_s = objetivo_s
         # Lo que sigue con la nota ya transcripta (el parte por voz), en su propio trabajador.
         self.al_procesar = al_procesar
+        # Tendencia de los sensores del equipo para la evidencia de la alerta: memoria local, no espera a nada.
+        self.contexto_sensores = contexto_sensores
         self.cola: asyncio.Queue[tuple[str, float]] = asyncio.Queue()
         self._notas: dict[str, NotaRecorrida] = {}
 
@@ -109,8 +113,15 @@ class ProcesadorNotas:
             # Primero el aviso al operador, después el evento: lo urgente es que se aleje y avise por radio.
             await self.bus.publicar(Topicos.TABLET, aviso, clave=ids.clave_publicacion(Topicos.TABLET, aviso.id))
             await self.bus.publicar(Topicos.EVENTOS, evento, clave=ids.clave_publicacion(Topicos.EVENTOS, evento.id))
+            sensores = {}
+            if self.contexto_sensores is not None:
+                try:
+                    sensores = self.contexto_sensores(equipo, nota.ts)
+                except Exception:  # noqa: BLE001 - el contexto es evidencia, no puede frenar la alerta
+                    log.exception("Sin contexto de sensores para la alerta de %s", nota_id)
             await self.db.guardar_evento(evento, {"detecciones": [d.__dict__ for d in detecciones],
-                                                  "transcripcion": texto, "fotos": nota.fotos})
+                                                  "transcripcion": texto, "fotos": nota.fotos,
+                                                  "sensores": sensores})
             t_alerta = int((time.monotonic() - t0) * 1000)
             await self.db.actualizar_nota(nota_id, seguridad_codigo=",".join(d.codigo for d in detecciones),
                                           seguridad_evidencia=detecciones[0].evidencia, t_alerta_ms=t_alerta)

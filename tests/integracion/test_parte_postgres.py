@@ -119,6 +119,70 @@ def test_dialogo_completo_persistido_en_postgres():
     _correr(prueba())
 
 
+def test_episodios_de_sensor_y_evidencia_de_eventos_en_postgres():
+    from datetime import datetime, timedelta, timezone
+
+    from parte_dobles import BusFalso
+    from planta_contrato import EventoSistema, LecturaSensor, Topicos
+
+    from sistema.dominio.equipos import CatalogoEquipos
+    from sistema.integraciones.mqtt import serializar
+    from sistema.persistencia.db import Db
+    from sistema.persistencia.deteccion import RepoDeteccion
+    from sistema.procesamiento.deteccion import DetectorPlanta
+
+    class Bus(BusFalso):
+        async def publicar(self, topico, modelo, clave=None, descartable=False):
+            serializar(topico, modelo)
+            if clave in self._claves:
+                return False
+            self._claves.add(clave)
+            self.publicados.append((topico, modelo))
+            return True
+
+    cat = CatalogoEquipos.desde_planta({"equipos": [{"tag": "B-101", "tipo": "bomba"}], "sensores": [
+        {"tag": "B-101", "variable": "vibracion", "unidad": "mm/s", "alarma_alta": 7.1, "disparo": 11.2}]})
+    t0 = datetime(2026, 11, 5, 9, 0, tzinfo=timezone(timedelta(hours=-3)))
+
+    def lec(i, v):
+        return LecturaSensor(tag="B-101", variable="vibracion", valor=v, unidad="mm/s", ts=t0 + timedelta(minutes=5 * i))
+
+    async def prueba():
+        pool = await _base_limpia()
+        try:
+            db, repo, bus = Db(pool), RepoDeteccion(pool), Bus()
+            d = DetectorPlanta(cat, bus, db, repo)
+            for i in range(6):
+                await d.lectura(lec(i, 8.0 + i * 0.1))
+            # Reinicio con la anomalía todavía activa: no se repite el evento; después vuelve a lo normal.
+            d = DetectorPlanta(cat, bus, db, repo)
+            await d.reanudar()
+            for i in range(6, 12):
+                await d.lectura(lec(i, 8.6 if i < 9 else 3.0))
+            eventos = [m for t, m in bus.publicados if t == Topicos.EVENTOS]
+            assert [e.id for e in eventos] == ["EV-S-B-101-vibracion-alta-20261105T0900"]
+            async with pool.connection() as c:
+                ep = await (await c.execute("SELECT * FROM anomalias_sensor")).fetchone()
+                ev = await (await c.execute("SELECT tipo, origen, contexto FROM eventos")).fetchone()
+            assert ep["fin"] == t0 + timedelta(minutes=55) and ep["muestras"] == 9 and ep["extremo"] == 8.6
+            assert (ev["tipo"], ev["origen"]) == ("Escalado", "sensor")
+            assert ev["contexto"]["limite"]["alarma_alta"] == 7.1 and ev["contexto"]["muestras"] == 3
+            assert isinstance(eventos[0], EventoSistema)
+            # Otro reinicio y la vibración vuelve a pasar el límite al rato: es la misma anomalía (rearme).
+            d = DetectorPlanta(cat, bus, db, repo)
+            await d.reanudar()
+            for i in range(12, 16):
+                await d.lectura(lec(i, 7.9))
+            assert len([m for t, m in bus.publicados if t == Topicos.EVENTOS]) == 1
+            async with pool.connection() as c:
+                ep = await (await c.execute("SELECT fin, muestras FROM anomalias_sensor")).fetchone()
+            assert ep["fin"] is None and ep["muestras"] == 9 + 4      # reabierto y sigue sumando lecturas
+        finally:
+            await pool.close()
+
+    _correr(prueba())
+
+
 def test_una_fila_por_equipo_y_variable_lo_impone_la_base():
     import psycopg
 

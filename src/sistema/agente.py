@@ -27,7 +27,9 @@ from .integraciones.enlace import MonitorEnlace
 from .integraciones.mqtt import BusPlanta
 from .llm.cliente import ClienteLLM
 from .persistencia.db import Db
+from .persistencia.deteccion import RepoDeteccion
 from .persistencia.partes import RepoPartes
+from .procesamiento.deteccion import DetectorPlanta
 from .procesamiento.entrada import Despachador, IngestaSensores
 from .procesamiento.historial import Historial
 from .procesamiento.notas import ProcesadorNotas
@@ -50,6 +52,7 @@ class Agente:
         self.db: Db | None = None
         self.procesador: ProcesadorNotas | None = None
         self.parte: AgenteParte | None = None
+        self.detector: DetectorPlanta | None = None
         # LLM local: respaldo de las reglas del parte. Sin LLM_URL el parte va solo por reglas.
         self.llm = (ClienteLLM(cfg.llm_url, cfg.llm_modelo, cfg.llm_timeout_s, cfg.llm_max_tokens_respuesta)
                     if cfg.llm_url else None)
@@ -105,6 +108,17 @@ class Agente:
                 await asyncio.sleep(2)
         return None
 
+    async def _reintentar_catalogo(self) -> None:
+        """Sin /api/planta al arrancar no hay límites ni nombres: se reintenta hasta tenerlos."""
+        while True:
+            catalogo = await self._catalogo()
+            if catalogo is not None:
+                assert self.detector and self.procesador and self.parte
+                self.detector.cat = self.procesador.equipos = self.parte._catalogo = catalogo
+                log.info("Catálogo de la planta cargado: detección con límites de /api/planta")
+                await asyncio.Event().wait()     # listo: la tarea queda quieta (si terminara, se relanzaría)
+            await asyncio.sleep(10)
+
     async def correr(self) -> None:
         tareas = [*self.bus.tareas(),
                   _supervisada("enlace", self.enlace.correr),
@@ -114,6 +128,10 @@ class Agente:
         catalogo = await self._catalogo()
         assert self.db is not None
         repo = RepoPartes(self.db.pool)
+        # Detección en planta (módulo B): límites de /api/planta, reglas en código, sin LLM ni red.
+        self.detector = DetectorPlanta(catalogo, self.bus, self.db, RepoDeteccion(self.db.pool))
+        await self.detector.reanudar()
+        detector = self.detector
         if self.llm is not None:
             self.llm.registrar = repo.registrar_llamada
         c = self.cfg
@@ -124,9 +142,10 @@ class Agente:
                         espera_real_min_s=c.parte_espera_real_min_s, timeout_s=c.parte_timeout_s,
                         llm_max_llamadas=c.llm_max_llamadas_por_nota, llm_max_tokens=c.llm_max_tokens_por_nota,
                         historial_dias=c.historial_dias),
-            stt=self.stt, reloj=lambda: self.bus.ultimo_ts_planta)
+            stt=self.stt, reloj=lambda: self.bus.ultimo_ts_planta, al_cerrar=detector.parte_cerrado)
         self.procesador = ProcesadorNotas(self.db, self.api, self.stt, self.bus, catalogo,
-                                          self.cfg.seguridad_objetivo_s, al_procesar=self.parte.encolar)
+                                          self.cfg.seguridad_objetivo_s, al_procesar=self.parte.encolar,
+                                          contexto_sensores=detector.contexto_equipo)
         for p in await self.db.publicaciones_pendientes():
             await self.bus.reencolar(p["clave"], p["topico"], _json(p["payload"]))
         await self.procesador.reanudar()
@@ -139,12 +158,14 @@ class Agente:
         self.despachador.manejar(NotaRecorrida, lambda nota, rec: procesador.recibir(nota, rec.recibido_mono))
         self.despachador.manejar(RespuestaOperador, lambda resp, rec: parte.recibir_respuesta(resp))
         self.ingesta = IngestaSensores(self.bus.sensores, self.db, self.cfg.sensores_lote_max,
-                                       self.cfg.sensores_lote_espera_s)
+                                       self.cfg.sensores_lote_espera_s, al_recibir=detector.lecturas)
         tareas += [_supervisada("notas", self.procesador.trabajar),
                    _supervisada("parte", self.parte.trabajar),
                    _supervisada("parte-vigilar", self.parte.vigilar),
                    _supervisada("despachar", self.despachador.correr),
                    _supervisada("sensores", self.ingesta.correr)]
+        if catalogo is None:
+            tareas.append(_supervisada("catalogo", self._reintentar_catalogo))
         self.listo.set()
         log.info("Sistema listo")
         try:

@@ -28,6 +28,7 @@ from .integraciones.mqtt import BusPlanta
 from .llm.cliente import ClienteLLM
 from .persistencia.db import Db
 from .persistencia.deteccion import RepoDeteccion
+from .persistencia.memoria import RepoMemoria
 from .persistencia.partes import RepoPartes
 from .procesamiento.deteccion import DetectorPlanta
 from .procesamiento.entrada import Despachador, IngestaSensores
@@ -108,6 +109,19 @@ class Agente:
                 await asyncio.sleep(2)
         return None
 
+    async def _purgar_memoria(self) -> None:
+        """Política de retención de la memoria (docs/memoria-y-contexto.md), cada `memoria_purga_cada_s`."""
+        assert self.db is not None
+        repo = RepoMemoria(self.db.pool)
+        while True:
+            try:
+                borrado = await repo.purgar()
+                if any(borrado.values()):
+                    log.info("Memoria purgada: %s", borrado)
+            except Exception as e:  # noqa: BLE001 — la purga nunca frena al agente
+                log.warning("No se pudo purgar la memoria: %s", e)
+            await asyncio.sleep(self.cfg.memoria_purga_cada_s)
+
     async def _reintentar_catalogo(self) -> None:
         """Sin /api/planta al arrancar no hay límites ni nombres: se reintenta hasta tenerlos."""
         while True:
@@ -163,7 +177,8 @@ class Agente:
                    _supervisada("parte", self.parte.trabajar),
                    _supervisada("parte-vigilar", self.parte.vigilar),
                    _supervisada("despachar", self.despachador.correr),
-                   _supervisada("sensores", self.ingesta.correr)]
+                   _supervisada("sensores", self.ingesta.correr),
+                   _supervisada("memoria-purga", self._purgar_memoria)]
         if catalogo is None:
             tareas.append(_supervisada("catalogo", self._reintentar_catalogo))
         self.listo.set()

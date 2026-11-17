@@ -5,8 +5,11 @@
 #
 # Todos los servicios corren en la PC de planta: solo en planta-lan, con la etiqueta academia.planta=pc
 # (se apagan de golpe en el corte de luz) y, entre todos, dentro de 4 CPU y 8 GB.
-# Presupuesto: agente 1.75 CPU / 2.25 GB + db 0.5 CPU / 1 GB + llm 1.25 CPU / 3 GB = 3.5 CPU / 6.25 GB.
-# Quedan 0.5 CPU / 1.75 GB para el servidor MCP (P3).
+# Presupuesto: agente 1.75 CPU / 2.25 GB + db 0.5 CPU / 1 GB + llm 1.25 CPU / 3 GB + mcp-datos 0.5 CPU / 1.5 GB
+# = 4 CPU / 7.75 GB.
+#
+# mcp-datos lee los datos oficiales de la planta (materiales.yaml y documentos/) de una carpeta montada de solo
+# lectura: por defecto ../academia2026-tp/datos (PLANTA_DATOS para cambiarla). No se copian al repo.
 
 name: sistema-pia3
 
@@ -91,6 +94,35 @@ services:
     deploy:
       resources:
         limits: {cpus: "1.25", memory: 3g}
+
+  # Tools de solo lectura por MCP (streamable HTTP en http://mcp-datos:8000/mcp, solo planta-lan) y el RAG.
+  mcp-datos:
+    <<: *planta
+    build:
+      context: .
+      dockerfile: docker/mcp.Dockerfile
+    environment:
+      <<: *proxy
+      PLANTA_URL: http://sim:8100
+      DATABASE_URL: postgresql://${POSTGRES_USER:-sistema}:${POSTGRES_PASSWORD:-sistema}@db:5432/${POSTGRES_DB:-sistema}
+      PLANTA_DATOS_DIR: /planta/datos
+      MCP_TOKEN: ${MCP_TOKEN:-}
+      RAG_HILOS: "1"
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    volumes:
+      - ${PLANTA_DATOS:-../academia2026-tp/datos}:/planta/datos:ro
+    depends_on:
+      db:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/salud', timeout=3)"]
+      interval: 15s
+      timeout: 5s
+      start_period: 300s
+      retries: 10
+    deploy:
+      resources:
+        limits: {cpus: "0.5", memory: 1536m}
 
 networks:
   planta-lan:

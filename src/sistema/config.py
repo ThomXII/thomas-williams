@@ -64,6 +64,18 @@ class Config(BaseSettings):
     llm_max_llamadas_por_nota: int = Field(default=3, ge=0, le=10)
     llm_max_tokens_por_nota: int = Field(default=4000, ge=0)
 
+    # RAG (corpus oficial montado de solo lectura) y servidor MCP de datos (servicio mcp-datos, solo planta-lan).
+    planta_datos_dir: str = "/planta/datos"
+    rag_modelo: str = "jinaai/jina-embeddings-v2-base-es"
+    rag_cache_dir: str | None = None
+    rag_hilos: int = Field(default=1, ge=1, le=4)
+    mcp_host: str = "0.0.0.0"
+    mcp_puerto: int = Field(default=8000, ge=1, le=65535)
+    mcp_token: str | None = None                      # si está, el HTTP pide Authorization: Bearer <token>
+    mcp_hosts_permitidos: str = "mcp-datos:8000,localhost:8000,127.0.0.1:8000"
+    tools_statement_timeout_ms: int = Field(default=5000, ge=100, le=60000)
+    memoria_purga_cada_s: float = Field(default=6 * 3600, gt=0)
+
     log_level: str = "INFO"
 
     @field_validator("stt_modelo")

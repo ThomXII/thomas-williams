@@ -6,8 +6,10 @@ de tablet y su latido.
 
 > Estado: **Entrega 1** · etapa 1 (infraestructura, MQTT, persistencia, registro de entradas, latido), P0 (STT local,
 > detector de seguridad y alerta) y **módulo A: parte de recorrida por voz** (borrador en la tablet, preguntas,
-> correcciones y parte confirmado por el operador) y **módulo B: detección en planta** (SinNovedad / Escalado por
-> parte y por sensores, alerta de seguridad). El RAG y las órdenes llegan en las próximas etapas.
+> correcciones y parte confirmado por el operador), **módulo B: detección en planta** (SinNovedad / Escalado por
+> parte y por sensores, alerta de seguridad) y **tools, MCP, RAG y memoria** (tools de solo lectura, servidor MCP
+> `mcp-datos`, RAG en PostgreSQL + pgvector con citas verificables, memoria con retención y el diseño del context
+> builder de la Entrega 2). El flujo de órdenes, la certificación y el habilita llegan en la Entrega 2.
 
 ## Requisitos
 
@@ -54,6 +56,12 @@ src/sistema/
     mqtt.py                 BusPlanta: conexión, reconexión, suscripciones, validación de entrada y salida
     api_planta.py           cliente HTTP de http://sim:8100 (solo LAN, nunca por el proxy)
     enlace.py               sonda del enlace a internet por enlace:3128
+  ingesta.py                carga materiales.yaml y el corpus oficial en PostgreSQL (idempotente)
+  herramientas/             tools de solo lectura: equipos, sensores, órdenes, inventario, tareas, documentos
+    base.py                 Ejecutor: validación estricta, timeout, reintentos, resultado uniforme, registro
+  mcp_datos/                servidor MCP (streamable HTTP en planta-lan y stdio) con las tools
+  rag/                      corpus, vigencia y aplicabilidad, embeddings locales, BM25 en SQL + pgvector, citas
+  contexto/anomalias.py     context builder del análisis de anomalías (diseño para la Entrega 2)
   llm/
     cliente.py              LLM local (lista autorizada, JSON validado, presupuesto, timeout, métricas)
     tareas.py               extracción de respaldo y respuestas libres, con control de citas y números
@@ -65,7 +73,12 @@ src/sistema/
                             003_parte.sql (adjuntos, partes, parte_mensajes, partes_confirmados, parte_filas,
                             llm_llamadas)
                             004_deteccion.sql (anomalias_sensor)
+                            005_rag.sql (documentos, fragmentos, términos BM25, vectores)
+                            006_catalogo.sql (repuestos, stock, lista de materiales, tareas)
+                            007_memoria.sql (conversaciones, mensajes, borradores, intentos, retención)
     deteccion.py            repositorio de los episodios de anomalía de sensores
+    catalogo.py, lectura.py repuestos y tareas; conexiones de solo lectura de las tools
+    memoria.py              memoria y purga según la política de retención
   procesamiento/
     entrada.py              Despachador (registro + reparto) e IngestaSensores (lotes)
     notas.py, stt.py, alerta.py   P0: nota → audio → STT local → seguridad → alerta
@@ -75,22 +88,26 @@ src/sistema/
     historial.py            límites de alarma (código) y atípicos contra 45 días del historiador
     deteccion.py            módulo B: partes y sensores → SinNovedad / Escalado, con evidencia y tendencia
   dominio/                  reglas puras: seguridad S1–S4, equipos, ids, texto, números, variables, parte
-tests/                      unitarios + reglas de docker-compose
-evaluacion/                 suite contra la verdad de campo (único lugar que usa /api/verdad)
-docker/agente.Dockerfile
+tests/                      unitarios + reglas de docker-compose; integracion/ contra PostgreSQL real
+evaluacion/                 suite contra la verdad de campo (único lugar que usa /api/verdad) y el retrieval
+docs/                       tools-y-mcp.md, rag.md, memoria-y-contexto.md
+docker/agente.Dockerfile, docker/mcp.Dockerfile
 ```
 
 ## Qué corre y dónde
 
 Todo corre en la PC de planta: servicios **solo** en `planta-lan`, con la etiqueta `academia.planta: pc`, salida a
 internet únicamente por `enlace:3128`, y entre todos dentro de **4 CPU y 8 GB** (lo verifica `tests/test_compose.py`).
+`mcp-datos` lee `materiales.yaml` y `documentos/` del repo oficial montado de solo lectura (por defecto
+`../academia2026-tp/datos`; `PLANTA_DATOS` para cambiarlo).
 
 | Servicio | Qué hace | Límite |
 | --- | --- | --- |
 | `agente` | MQTT, registro de entradas, ingesta de sensores, STT local, seguridad, parte por voz, latido | 1,75 CPU · 2,25 GB |
 | `db` | PostgreSQL 16 + pgvector | 0,5 CPU · 1 GB |
 | `llm` | Ollama con `qwen2.5:1.5b-instruct` (respaldo del parte por voz) | 1,25 CPU · 3 GB |
-| **Total** | | **3,5 CPU · 6,25 GB** (quedan 0,5 CPU · 1,75 GB para MCP) |
+| `mcp-datos` | ingesta del RAG y del catálogo; servidor MCP con las tools de solo lectura (`:8000/mcp`) | 0,5 CPU · 1,5 GB |
+| **Total** | | **4 CPU · 7,75 GB** |
 
 `NO_PROXY` incluye `broker`, `sim`, `localhost` y los servicios propios (`db`, `llm`, `mcp-datos`): lo local nunca
 pasa por el enlace, así que no se cae con él. Ningún servicio publica puertos.
@@ -179,6 +196,36 @@ enlace caído.
   `AlertaSeguridad`. Corre antes que cualquier otra cosa de la nota; la evidencia suma la tendencia de los sensores
   del equipo (memoria local, no frena la alerta).
 
+## Tools, MCP, RAG y memoria (Entrega 1)
+
+- **Tools de solo lectura** ([docs/tools-y-mcp.md](docs/tools-y-mcp.md)): `equipos_planta`, `historial_sensor`,
+  `historial_ordenes`, `inventario`, `catalogo_tareas`, `buscar_documentos` y `verificar_cita`. Esquemas Pydantic
+  estrictos (`extra="forbid"`, `strict=True`), timeout por intento, reintentos solo ante fallas transitorias y un
+  resultado uniforme. La base garantiza el solo lectura (`default_transaction_read_only`) y por la API solo salen GET.
+- **MCP**: el servicio `mcp-datos` expone las siete tools por streamable HTTP en `planta-lan` (y por stdio en local),
+  anotadas como de solo lectura y con token opcional.
+- **RAG** ([docs/rag.md](docs/rag.md)): PostgreSQL 16 + pgvector, una sección por fragmento con su cita oficial,
+  metadatos de equipo, fabricante, documento, sección, página y vigencia; BM25 en SQL + embeddings locales
+  (`jina-embeddings-v2-base-es`) fusionados con RRF. La Rev. C del manual de la TX-350 vale hasta 2023-03-15 y la
+  lista de precios anterior hasta 2025-01-01: una consulta de hoy recibe la Rev. D; una de "un trabajo de 2024", los
+  precios de 2024. Excluye otros modelos, opcionales, instalación y otras plantas.
+- **Memoria** ([docs/memoria-y-contexto.md](docs/memoria-y-contexto.md)): conversaciones, mensajes (con
+  `confiable=false` para lo que dicen personas), borradores versionados e intentos en PostgreSQL, con la política de
+  retención en una tabla y purga cada 6 h. Ahí también está el diseño del context builder de la Entrega 2 y qué
+  información sale del RAG y cuál de las APIs o SQL.
+
+Evaluación con el evaluador oficial sobre las 71 preguntas de `evaluacion/retrieval.json` (corrida del 2026-11-16;
+detalle y ablaciones en [docs/rag.md](docs/rag.md)):
+
+| | hit@5 | recall@5 | recall@10 | MRR | distractor@5 | TX350-C antes que TX350-D en el top 5 |
+| --- | --- | --- | --- | --- | --- | --- |
+| BM25 oficial (línea de base) | 0,845 | 0,664 | 0,772 | 0,573 | 0,099 | 39 de 71 preguntas (65 apariciones) |
+| Híbrido del sistema | **0,887** | **0,723** | **0,826** | **0,719** | **0,000** | **0 (0 apariciones)** |
+
+Por tipo de pregunta el híbrido queda por debajo de BM25 en diagnóstico, historial y contrato; y la fusión se eligió
+comparando cinco variantes sobre estas mismas preguntas (no hay un conjunto aparte), así que la mejora es una
+estimación optimista. Las dos cosas están detalladas en [docs/rag.md](docs/rag.md).
+
 ## Latido
 
 `sistema/estado` cada 30 s reales, con cadencia fija (no deriva), `ts` del reloj de la planta (el último `ts` recibido),
@@ -213,10 +260,29 @@ oficial (`--stt audio` transcribe con faster-whisper las notas que tienen voz gr
 python evaluacion/eval_escenario.py --planta-repo ../academia2026-tp --escenario fuga-sin-enlace --stt audio
 ```
 
-Integración con PostgreSQL real (base descartable; ver el docstring de `tests/integracion/test_parte_postgres.py`):
+Integración con PostgreSQL 16 + pgvector real (base descartable: parte por voz, RAG, tools de SQL, conexión de
+solo lectura y memoria con su purga):
 
 ```bash
+docker run -d --rm --name pg-prueba -p 55432:5432 -e POSTGRES_PASSWORD=prueba pgvector/pgvector:pg16
 PG_PRUEBA_URL=postgresql://postgres:prueba@localhost:55432/postgres pytest tests/integracion -v
+```
+
+Al 2026-11-16: 342 pruebas pasan con la base (330 pasan y 13 se saltean sin ella); la que queda salteada es la de
+reconexión MQTT, que necesita un broker.
+
+Retrieval contra la suite oficial (indexa el corpus con el modelo local y llama a `corpus.evaluar.evaluar`):
+
+```bash
+docker exec pg-prueba psql -U postgres -c "CREATE DATABASE eval"
+python evaluacion/eval_retrieval.py --planta-repo ../academia2026-tp --db postgresql://postgres:prueba@localhost:55432/eval
+```
+
+Cargar el catálogo y el corpus a mano (lo hace `mcp-datos` al arrancar) y el servidor MCP por stdio:
+
+```bash
+python -m sistema.ingesta --datos ../academia2026-tp/datos
+python -m sistema.mcp_datos --transporte stdio
 ```
 
 ## Decisiones
@@ -225,3 +291,13 @@ PG_PRUEBA_URL=postgresql://postgres:prueba@localhost:55432/postgres pytest tests
   `docs/contrato.md` apunta a `academia2026-planta`, que hoy no existe; se usa `academia2026-tp#subdirectory=contrato`.
 - **Seguridad en código**, determinista y sin nube; se decide antes que cualquier otro procesamiento de la nota.
 - **`/api/verdad`** solo se usa en `evaluacion/`, nunca en `src/`.
+- **Datos oficiales montados, no copiados**: `materiales.yaml` y el corpus se leen del repo de la planta (volumen de
+  solo lectura) y se cargan en PostgreSQL con `sistema.ingesta`; el evaluador de retrieval se importa del repo
+  oficial.
+- **Los números que deciden salen de la API o de SQL; el RAG explica y se cita.** Los límites son los de
+  `/api/planta`, nunca los de un manual.
+- **Una sección = un fragmento = una cita**: el id del fragmento es la cita oficial; no hay que reconstruirla.
+- **Vigencia por fecha de referencia**, no un booleano: la misma base responde por hoy (Rev. D, precios vigentes) y
+  por un trabajo de 2024 (precios de 2024).
+- **MCP de bajo nivel** (no FastMCP) para publicar exactamente los esquemas Pydantic y anotar las tools como de solo
+  lectura.

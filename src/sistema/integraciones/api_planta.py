@@ -50,6 +50,14 @@ class ApiPlanta:
         r.raise_for_status()
         return r.json()
 
+    async def historial_ordenes(self, equipo: str | None = None, desde: datetime | None = None,
+                                hasta: datetime | None = None) -> list[dict]:
+        """Órdenes de trabajo: dos años del archivo (texto libre de campo) más las del precalentamiento."""
+        r = await self._get("/api/historial-ordenes", equipo=equipo, desde=desde.isoformat() if desde else None,
+                            hasta=hasta.isoformat() if hasta else None)
+        r.raise_for_status()
+        return r.json()
+
     async def descargar(self, url: str) -> bytes:
         """Audio o foto servidos por la planta (`audio_url`, `fotos`): rutas relativas a la API."""
         r = await self._get(url)

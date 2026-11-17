@@ -36,16 +36,24 @@ class Db:
 
     async def migrar(self) -> None:
         async with self.pool.connection() as c:
-            await c.execute("CREATE TABLE IF NOT EXISTS migraciones (nombre text PRIMARY KEY, aplicada_en timestamptz DEFAULT now())")
-            aplicadas = {r["nombre"] for r in await (await c.execute("SELECT nombre FROM migraciones")).fetchall()}
-            carpeta = resources.files("sistema.persistencia") / "migraciones"
-            for archivo in sorted(carpeta.iterdir(), key=lambda p: p.name):
-                if not archivo.name.endswith(".sql") or archivo.name in aplicadas:
-                    continue
-                async with c.transaction():
-                    await c.execute(archivo.read_text(encoding="utf-8"))
-                    await c.execute("INSERT INTO migraciones (nombre) VALUES (%s)", (archivo.name,))
-                log.info("Migración aplicada: %s", archivo.name)
+            # El agente y mcp-datos migran al arrancar: un lock de sesión evita que lo hagan a la vez.
+            await c.execute("SELECT pg_advisory_lock(727001)")
+            try:
+                await self._migrar(c)
+            finally:
+                await c.execute("SELECT pg_advisory_unlock(727001)")
+
+    async def _migrar(self, c) -> None:
+        await c.execute("CREATE TABLE IF NOT EXISTS migraciones (nombre text PRIMARY KEY, aplicada_en timestamptz DEFAULT now())")
+        aplicadas = {r["nombre"] for r in await (await c.execute("SELECT nombre FROM migraciones")).fetchall()}
+        carpeta = resources.files("sistema.persistencia") / "migraciones"
+        for archivo in sorted(carpeta.iterdir(), key=lambda p: p.name):
+            if not archivo.name.endswith(".sql") or archivo.name in aplicadas:
+                continue
+            async with c.transaction():
+                await c.execute(archivo.read_text(encoding="utf-8"))
+                await c.execute("INSERT INTO migraciones (nombre) VALUES (%s)", (archivo.name,))
+            log.info("Migración aplicada: %s", archivo.name)
 
     async def cerrar(self) -> None:
         await self.pool.close()

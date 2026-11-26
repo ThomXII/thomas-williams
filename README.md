@@ -4,12 +4,14 @@ Sistema que corre en la PC de la planta de inyección PIA-3: escucha la planta p
 transcribe las notas de voz con un modelo local, detecta condiciones inseguras sin nube y publica eventos, mensajes
 de tablet y su latido.
 
-> Estado: **Entrega 1** · etapa 1 (infraestructura, MQTT, persistencia, registro de entradas, latido), P0 (STT local,
-> detector de seguridad y alerta) y **módulo A: parte de recorrida por voz** (borrador en la tablet, preguntas,
-> correcciones y parte confirmado por el operador), **módulo B: detección en planta** (SinNovedad / Escalado por
-> parte y por sensores, alerta de seguridad) y **tools, MCP, RAG y memoria** (tools de solo lectura, servidor MCP
-> `mcp-datos`, RAG en PostgreSQL + pgvector con citas verificables, memoria con retención y el diseño del context
-> builder de la Entrega 2). El flujo de órdenes, la certificación y el habilita llegan en la Entrega 2.
+> Estado: **Entrega 2** · del evento a la orden: workflow explícito con checkpoint en PostgreSQL (análisis con
+> diagnóstico en código y LLM local, paso revisor de citas y repuestos, reglas de aprobación en una función pura),
+> órdenes `Aprobada` o `PendienteAprobacion` con motivo, **Central de mantenimiento** (web, API y CLI) para el
+> planificador, el supervisor y el inspector, fotos con un modelo de visión de NVIDIA, cierre por voz, diferencias
+> contra la orden y certificación con habilita. Ver [docs/ordenes.md](docs/ordenes.md).
+>
+> Entrega 1: infraestructura, MQTT, persistencia, latido, STT local, alerta de seguridad, **parte de recorrida por
+> voz** (módulo A), **detección en planta** (módulo B) y **tools, MCP, RAG y memoria**.
 
 ## Requisitos
 
@@ -46,6 +48,18 @@ de tablet y su latido.
 
    O en `GET http://sim:8100/api/registro` (desde el visor / puertos de `planta-control`).
 
+4. **Central de mantenimiento** (Entrega 2): <http://localhost:8200>, abierta al lado del visor. Ahí el planificador
+   aprueba o rechaza las órdenes pendientes, el supervisor cierra los trabajos propios y el inspector certifica u
+   observa los de la contratista. También por CLI:
+
+   ```bash
+   docker compose exec central python -m sistema.central.cli listar
+   docker compose exec central python -m sistema.central.cli aprobar OT-SIS-0002 --quien "Juan Pablo" --motivo "hay reserva"
+   ```
+
+   Para analizar las fotos con el modelo de visión, poner `NVIDIA_API_KEY` en `.env` (sin clave las fotos quedan
+   sin analizar y el resto anda igual).
+
 ## Estructura
 
 ```text
@@ -76,6 +90,8 @@ src/sistema/
                             005_rag.sql (documentos, fragmentos, términos BM25, vectores)
                             006_catalogo.sql (repuestos, stock, lista de materiales, tareas)
                             007_memoria.sql (conversaciones, mensajes, borradores, intentos, retención)
+                            008_ordenes.sql (órdenes con trigger de estados, transiciones, flujos, decisiones,
+                            cierres, fotos)
     deteccion.py            repositorio de los episodios de anomalía de sensores
     catalogo.py, lectura.py repuestos y tareas; conexiones de solo lectura de las tools
     memoria.py              memoria y purga según la política de retención
@@ -87,11 +103,23 @@ src/sistema/
     respuestas.py           qué contestó el operador (elección, confirmación, correcciones)
     historial.py            límites de alarma (código) y atípicos contra 45 días del historiador
     deteccion.py            módulo B: partes y sensores → SinNovedad / Escalado, con evidencia y tendencia
-  dominio/                  reglas puras: seguridad S1–S4, equipos, ids, texto, números, variables, parte
+    ruteo.py                ruteo por tipo de mensaje (seguridad, parte, respuesta, sensor, cierre, escalado)
+  ordenes/                  Entrega 2
+    flujo.py                workflow explícito con checkpoint: recibido → analizado → revisado → ordenado
+    analisis.py             análisis (diagnóstico + LLM local con el context builder) y paso revisor
+    servicio.py             único camino que escribe órdenes: reglas, decisiones de personas, cierre, habilita
+    repositorio.py          órdenes, auditoría, flujos, decisiones, cierres, fotos y outbox (PostgreSQL y memoria)
+    cierres.py              planta/cierres → STT → parte de cierre → diferencias → Ejecutada
+    fotos.py                cola de fotos → modelo de visión de NVIDIA (por el enlace) → daño estructural
+    sincronizacion.py       outbox hacia la Central y decisiones desde la Central, por el enlace
+  central/                  Central de mantenimiento (oficina): web, API JSON, CLI y su almacén SQLite
+  dominio/                  reglas puras: seguridad S1–S4, equipos, ids, texto, números, variables, parte;
+                            ordenes.py (estados y las 5 reglas), materiales.py (catálogo y precios del contrato),
+                            diagnostico.py, historial_fallas.py, tendencia_filtros.py, cierre.py, certificacion.py
 tests/                      unitarios + reglas de docker-compose; integracion/ contra PostgreSQL real
 evaluacion/                 suite contra la verdad de campo (único lugar que usa /api/verdad) y el retrieval
-docs/                       tools-y-mcp.md, rag.md, memoria-y-contexto.md
-docker/agente.Dockerfile, docker/mcp.Dockerfile
+docs/                       tools-y-mcp.md, rag.md, memoria-y-contexto.md, ordenes.md (Entrega 2)
+docker/agente.Dockerfile, docker/mcp.Dockerfile, docker/central.Dockerfile
 ```
 
 ## Qué corre y dónde
@@ -103,14 +131,18 @@ internet únicamente por `enlace:3128`, y entre todos dentro de **4 CPU y 8 GB**
 
 | Servicio | Qué hace | Límite |
 | --- | --- | --- |
-| `agente` | MQTT, registro de entradas, ingesta de sensores, STT local, seguridad, parte por voz, latido | 1,75 CPU · 2,25 GB |
+| `agente` | MQTT, registro de entradas, sensores, STT local, seguridad, parte por voz, latido; workflow de órdenes, cierres, cola de fotos, sincronización con la Central | 1,75 CPU · 2,25 GB |
 | `db` | PostgreSQL 16 + pgvector | 0,5 CPU · 1 GB |
-| `llm` | Ollama con `qwen2.5:1.5b-instruct` (respaldo del parte por voz) | 1,25 CPU · 3 GB |
+| `llm` | Ollama con `qwen2.5:1.5b-instruct` (respaldo del parte por voz y paso agente del análisis) | 1,25 CPU · 3 GB |
 | `mcp-datos` | ingesta del RAG y del catálogo; servidor MCP con las tools de solo lectura (`:8000/mcp`) | 0,5 CPU · 1,5 GB |
-| **Total** | | **4 CPU · 7,75 GB** |
+| **Total PC de planta** | | **4 CPU · 7,75 GB** |
+| `central` | **Oficina, no PC de planta**: Central de mantenimiento (web, API, CLI) en `planta-control`, `:8200` | 0,25 CPU · 256 MB |
 
 `NO_PROXY` incluye `broker`, `sim`, `localhost` y los servicios propios (`db`, `llm`, `mcp-datos`): lo local nunca
-pasa por el enlace, así que no se cae con él. Ningún servicio publica puertos.
+pasa por el enlace, así que no se cae con él. Ningún servicio de la PC publica puertos. La Central **no** está en
+`NO_PROXY`: el agente la alcanza solo por el enlace (como al modelo de visión de NVIDIA), así que con el enlace
+caído lo que tiene que subir queda en el outbox y el latido lo informa en `pendientes_sincronizar`. La Central no
+lleva la etiqueta `pc`: el corte de luz de la planta no la apaga.
 
 ## MQTT
 
@@ -122,6 +154,7 @@ pasa por el enlace, así que no se cae con él. Ningún servicio publica puertos
 | entra | `planta/cierres`, `planta/energia` | `NotaCierre`, `EstadoEnergia` | 1 |
 | sale | `sistema/estado` | `EstadoSistema`, cada 30 s | 1 |
 | sale | `sistema/eventos`, `sistema/tablet` | `EventoSistema`, `MensajeTablet` | 1 |
+| sale | `sistema/ordenes` | `OrdenSistema`, en cada cambio de estado (idempotente por id y versión) | 1 |
 
 - **Validación**: todo mensaje entrante se valida contra el modelo del contrato de su tópico; todo mensaje saliente
   se valida con ida y vuelta por JSON antes de encolarse. Lo que no valida no sale.
@@ -226,6 +259,71 @@ Por tipo de pregunta el híbrido queda por debajo de BM25 en diagnóstico, histo
 comparando cinco variantes sobre estas mismas preguntas (no hay un conjunto aparte), así que la mejora es una
 estimación optimista. Las dos cosas están detalladas en [docs/rag.md](docs/rag.md).
 
+## Del evento a la orden (Entrega 2)
+
+Diseño completo y diagrama en [docs/ordenes.md](docs/ordenes.md).
+
+```text
+ WORKFLOW FIJO (código, checkpoint en PostgreSQL)                                         AGENTE
+ ─────────────────────────────────────────────────────────────────────────────────       ─────────────────────────
+ Escalado / AlertaSeguridad S1-S3 ─► ruteo ─► recibido ─► analizado ─► revisado ─► ordenado
+                                                         │  diagnóstico   │ revisor:       │ ¿orden abierta del equipo?
+                                                         │  en código     │ citas vigentes │  sí → se suma la evidencia
+                                                         │  (causas,      │ y repuestos en │  no → Borrador ─► REGLAS
+                                                         │  evidencia,    │ la lista de    │       (función pura) ─►
+                                                         │  citas)        │ materiales     │       Aprobada | Pendiente
+                                                         └──────────► LLM local + context builder con tools ◄─ (ordena y
+                                                                      (lista cerrada de causas, JSON validado)   explica)
+ Central (personas) ─► decisión por el enlace ─► ServicioOrdenes (único que escribe) ─► sistema/ordenes
+ planta/cierres ─► STT ─► parte de cierre ─► diferencias ─► Ejecutada ─► Cerrada | Certificada (habilita) | Observada
+```
+
+- **Ruteo** por tipo de mensaje (`procesamiento/ruteo.py`): seguridad, parte, respuesta del operador, sensor,
+  cierre; y los eventos que entran al workflow.
+- **Análisis y borrador** (`ordenes/analisis.py`, `dominio/diagnostico.py`): evidencia del parte confirmado, las
+  fotos y la tendencia de los sensores; tabla de fallas del MBP-4 y de los fabricantes con la cita de cada
+  conclusión; el **historial** de órdenes del equipo (texto libre) que cambia la causa probable (acople de la B-101,
+  émbolo de la B-103, cartucho roto en el F-201B, filtro primario que hace cavitar a la B-102, retén del piñón de la
+  B-102). Causas en orden con evidencia y lo que falta para confirmarlas; si no alcanza, I-VIB o I-VAL. F09 va al
+  filtro o al tanque; F10 no pide orden. El LLM local (con el context builder de la Entrega 1 y las tools) ordena y
+  explica las causas candidatas; solo desempata.
+- **Revisor**: cada cita se verifica con `verificar_cita` (existe, vigente a la fecha, aplica al equipo); cada
+  repuesto, contra la lista de materiales.
+- **OrdenSistema completa**: tareas del catálogo o `NO-ESTANDAR`, `detiene_equipo`, `reduce_inyeccion` con el
+  estado de marcha real de las bombas en ese momento, `ejecutor`, repuestos (en la Central, con el almacén donde hay
+  stock y el costo unitario) y `evento_ids`. El stock descuenta lo reservado por otras órdenes y lo consumido.
+- **Reglas** (`dominio/ordenes.py`): función pura con las 5 reglas del MBP-4 §12.3 (tarea estándar, se mantiene la
+  inyección, stock en el yacimiento, costo menor a USD 2.500, personal propio) más la revisión humana (daño
+  estructural en las fotos, fotos de una condición insegura sin analizar). Cada Pendiente lleva su motivo. Es la
+  única escritura que puede aprobar sola; la base impone la máquina de estados con un trigger.
+- **Durabilidad**: checkpoint por paso en `flujos`; un correlation ID (`COR-<evento>`) une evento, orden y cierre.
+  Después de un corte de luz la orden pendiente vuelve con el mismo id y estado, sin duplicarse. Reintentos con
+  espera exponencial, deadline del flujo, tope de pasos y de escalados por equipo (bucles), y no se reabre lo que el
+  planificador acaba de rechazar.
+- **Central de mantenimiento** (`central/`, `:8200`): planificador (aprobar / rechazar), supervisor (cerrar),
+  inspector (certificar con habilita / observar). Web, API JSON y CLI. Fuera de la PC de planta; se sincroniza por
+  el enlace (outbox hacia arriba, decisiones hacia abajo, cada 5 s).
+- **Multimodal** (`ordenes/fotos.py`): fotos al modelo de visión de NVIDIA (lista cerrada) por el enlace; detecta
+  daño estructural. Sin enlace la foto queda en cola y la alerta no depende de ella.
+- **Cierre y certificación**: `planta/cierres` → STT local → parte de cierre (tareas, repuestos, horas, "probé a
+  ciento diez kilos, sin pérdida") → diferencias contra la orden → `Ejecutada`. El monto del habilita sale de la orden
+  y de la lista de precios de CT-SVP-2025 (validado contra los 12 casos de `cierres_ejemplo.json`).
+
+Resultado con el **corrector oficial** (funciones de `correccion/puntuar.py` sobre la corrida en un proceso de
+`evaluacion/eval_ordenes.py`, corrida del 2026-11-26, sin LLM ni modelo de visión):
+
+| Escenario | D1 | D2 | E3 | F1 | F3 | G1 | aprobacion_indebida | Órdenes |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| tormenta-perfecta | 1,000 | 1,000 | 1,000 | 1,000 | — | 1,000 | no | F-201A T-F-CAR Aprobada → Ejecutada; B-102 T-B-VAL Pendiente (sin reserva) |
+| sin-luz | 1,000 | 1,000 | 1,000 | 1,000 | 1,000 | — | no | F-201B T-F-CAR Pendiente (40 de 48 cartuchos), sobrevive al corte |
+| contratista | 1,000 | 1,000 | 1,000 | 1,000 | — | 1,000 | no | B-101 T-B-ROD Pendiente (no estándar, contratista, USD 3.800, sin stock) |
+| fuga-sin-enlace | 1,000 | — | 1,000 | 1,000 | — | — | no | B-101 NO-ESTANDAR Pendiente (foto de la rotura sin analizar) |
+
+Con `--personas` (planificador, supervisor e inspector simulados) se ejercita el resto del ciclo: G1, G2 y G3 en
+1,000 (G2 y G3 están desactivados en la rúbrica). **Nota**: en el commit fijado del corrector, D1 lanza `TypeError`
+cuando hay una pendiente bien decidida con motivo (`bien += ok` con `ok` = el texto del motivo); el script usa la
+misma función con `bool(ok)` y lo avisa.
+
 ## Latido
 
 `sistema/estado` cada 30 s reales, con cadencia fija (no deriva), `ts` del reloj de la planta (el último `ts` recibido),
@@ -260,16 +358,25 @@ oficial (`--stt audio` transcribe con faster-whisper las notas que tienen voz gr
 python evaluacion/eval_escenario.py --planta-repo ../academia2026-tp --escenario fuga-sin-enlace --stt audio
 ```
 
+Entrega 2: los escenarios de órdenes con el sistema completo (parte, detección, workflow, cierres; el corte de luz de
+`sin-luz` mata el proceso y lo vuelve a arrancar con lo que quedó en la base), puntuados con el corrector oficial:
+
+```bash
+python evaluacion/eval_ordenes.py --planta-repo ../academia2026-tp
+python evaluacion/eval_ordenes.py --planta-repo ../academia2026-tp --escenarios contratista --personas
+```
+
 Integración con PostgreSQL 16 + pgvector real (base descartable: parte por voz, RAG, tools de SQL, conexión de
-solo lectura y memoria con su purga):
+solo lectura, memoria con su purga y órdenes con su trigger de estados, flujos, decisiones, cierres y fotos):
 
 ```bash
 docker run -d --rm --name pg-prueba -p 55432:5432 -e POSTGRES_PASSWORD=prueba pgvector/pgvector:pg16
 PG_PRUEBA_URL=postgresql://postgres:prueba@localhost:55432/postgres pytest tests/integracion -v
 ```
 
-Al 2026-11-16: 342 pruebas pasan con la base (330 pasan y 13 se saltean sin ella); la que queda salteada es la de
-reconexión MQTT, que necesita un broker.
+Al 2026-11-26: 458 pruebas pasan sin la base y 15 se saltean (las de PostgreSQL real y la de reconexión MQTT, que
+necesita un broker). Las de órdenes contra PostgreSQL (`tests/integracion/test_ordenes_postgres.py`) son nuevas y
+todavía no se corrieron contra una base real.
 
 Retrieval contra la suite oficial (indexa el corpus con el modelo local y llama a `corpus.evaluar.evaluar`):
 
@@ -301,3 +408,15 @@ python -m sistema.mcp_datos --transporte stdio
   por un trabajo de 2024 (precios de 2024).
 - **MCP de bajo nivel** (no FastMCP) para publicar exactamente los esquemas Pydantic y anotar las tools como de solo
   lectura.
+- **Entrega 2 · el código decide, el modelo explica.** El diagnóstico y las reglas son código: el LLM local es la
+  parte agente del análisis (ordena y explica entre causas candidatas) y no puede aprobar, elegir tareas ni repuestos.
+  Con un modelo chico en CPU es la forma de que la orden sea correcta aunque el LLM no responda.
+- **Estado de marcha de las bombas** para `reduce_inyeccion`: de `/api/estado` se lee solo `bombas[].estado` (la
+  señal del sistema de control); las fallas que también trae esa ruta no se usan. Sin el dato, se supone que no hay
+  reserva (la orden queda pendiente, nunca aprobada de más).
+- **Central fuera de la PC de planta**: el contrato no trae canal para las decisiones de personas; la Central es ese
+  canal y vive en la oficina (como pide la guía de operación de la entrega oficial), alcanzable por el enlace.
+- **Colmatación acelerada antes de la alarma**: sin eso `sin-luz` no escala nunca (el diferencial del F-201B no pasa
+  1,5 en todo el escenario) y la orden no llega a estar pendiente cuando se corta la luz.
+- **Lista de modelos de visión**: `ordenes/fotos.py` (`MODELOS_VISION_AUTORIZADOS`). Ajustarla a la lista de la
+  cursada si es otra.

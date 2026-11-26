@@ -10,6 +10,11 @@
 #
 # mcp-datos lee los datos oficiales de la planta (materiales.yaml y documentos/) de una carpeta montada de solo
 # lectura: por defecto ../academia2026-tp/datos (PLANTA_DATOS para cambiarla). No se copian al repo.
+#
+# Entrega 2: la Central de mantenimiento (servicio central, http://localhost:8200) es la oficina del planificador,
+# el supervisor y el inspector. NO es la PC de planta: no lleva la etiqueta pc (no se apaga con el corte de luz), no
+# está en planta-lan y no cuenta en el presupuesto de 4 CPU / 8 GB. El agente la alcanza solo por el enlace
+# (enlace:3128, que está en planta-control): con el enlace caído, lo que sube y las decisiones esperan.
 
 name: sistema-pia3
 
@@ -69,6 +74,15 @@ services:
       LLM_URL: http://llm:11434/v1
       LLM_MODELO: ${LLM_MODELO:-qwen2.5:1.5b-instruct}
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      # Entrega 2: Central de mantenimiento (por el enlace) y modelo de visión de NVIDIA (nube, por el enlace).
+      CENTRAL_URL: ${CENTRAL_URL:-http://central:8200}
+      CENTRAL_TOKEN: ${CENTRAL_TOKEN:-}
+      NVIDIA_API_KEY: ${NVIDIA_API_KEY:-}
+      VISION_MODELO: ${VISION_MODELO:-meta/llama-3.2-11b-vision-instruct}
+      PLANTA_DATOS_DIR: /planta/datos
+    volumes:
+      # materiales.yaml de respaldo si el catálogo todavía no está en la base (lo carga mcp-datos).
+      - ${PLANTA_DATOS:-../academia2026-tp/datos}:/planta/datos:ro
     # El LLM no es dependencia dura: si no está, el parte sigue por reglas.
     depends_on:
       db:
@@ -124,9 +138,36 @@ services:
       resources:
         limits: {cpus: "0.5", memory: 1536m}
 
+  # Central de mantenimiento (oficina, fuera de la PC de planta): web, API y CLI del planificador, supervisor e
+  # inspector. Guarda sus datos en un volumen propio (SQLite).
+  central:
+    build:
+      context: .
+      dockerfile: docker/central.Dockerfile
+    networks: [planta-control]
+    labels:
+      academia.rol: oficina
+    ports: ["${CENTRAL_PUERTO:-8200}:8200"]
+    environment:
+      CENTRAL_TOKEN: ${CENTRAL_TOKEN:-}
+      LOG_LEVEL: ${LOG_LEVEL:-INFO}
+    volumes:
+      - central-datos:/datos
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options: {max-size: "10m", max-file: "3"}
+    deploy:
+      resources:
+        limits: {cpus: "0.25", memory: 256m}
+
 networks:
   planta-lan:
+    external: true
+  # La red de control de la planta oficial: ahí están el enlace y la oficina.
+  planta-control:
     external: true
 
 volumes:
   db-datos:
+  central-datos:

@@ -3,8 +3,14 @@
 Orden de arranque (importa para la corrección: el corrector suelta el reloj de la planta con el primer latido):
 1. MQTT: conecta y se suscribe enseguida; lo que llega se encola y no se pierde mientras el resto arranca.
 2. Postgres (migraciones) y STT (pesos locales) en paralelo.
-3. Retoma lo que quedó a medio hacer (notas y publicaciones) y empieza a consumir la cola.
+3. Retoma lo que quedó a medio hacer (notas, publicaciones, flujos de órdenes, cierres, decisiones) y empieza a
+   consumir la cola.
 4. Primer latido cuando todo está listo, o al tope configurado; después, cada 30 s reales.
+
+Entrega 2: los escalados y las alertas S1/S3 siguen al workflow de órdenes (`ordenes/flujo.py`), los cierres por voz a
+`ordenes/cierres.py`, las fotos al modelo de visión (`ordenes/fotos.py`) y las decisiones de las personas llegan de la
+Central de mantenimiento por el enlace (`ordenes/sincronizacion.py`). Todo escribe sobre órdenes por un único camino:
+`ordenes/servicio.py`.
 """
 
 from __future__ import annotations
@@ -18,15 +24,27 @@ import time
 from collections.abc import Awaitable, Callable
 from datetime import datetime, timezone
 
-from planta_contrato import EstadoSistema, NotaRecorrida, RespuestaOperador, Topicos
+from planta_contrato import EstadoEnergia, EstadoSistema, NotaCierre, NotaRecorrida, RespuestaOperador, Topicos
 
 from .config import Config, config
+from .contexto.anomalias import ConstructorContexto
+from .dominio.materiales import CatalogoMateriales
+from .herramientas import Ejecutor, Fuentes, registro
 from .dominio.equipos import CatalogoEquipos
 from .integraciones.api_planta import ApiPlanta
 from .integraciones.enlace import MonitorEnlace
 from .integraciones.mqtt import BusPlanta
 from .llm.cliente import ClienteLLM
+from .ordenes.analisis import Analizador, Revisor
+from .ordenes.cierres import ProcesadorCierres
+from .ordenes.flujo import FlujoOrdenes
+from .ordenes.fotos import AnalizadorFotos, ClienteVision
+from .ordenes.repositorio import RepoOrdenes
+from .ordenes.servicio import ServicioOrdenes
+from .ordenes.sincronizacion import SincronizadorCentral
+from .persistencia.catalogo import RepoCatalogo, cargar_materiales
 from .persistencia.db import Db
+from .persistencia.lectura import LecturasLocales, pool_lectura
 from .persistencia.deteccion import RepoDeteccion
 from .persistencia.memoria import RepoMemoria
 from .persistencia.partes import RepoPartes
@@ -36,6 +54,8 @@ from .procesamiento.historial import Historial
 from .procesamiento.notas import ProcesadorNotas
 from .procesamiento.parte import AgenteParte, ConfigParte
 from .procesamiento.stt import Transcriptor
+from .rag.buscador import Buscador
+from .rag.repositorio import RepoRag
 
 log = logging.getLogger("sistema")
 
@@ -59,6 +79,9 @@ class Agente:
                     if cfg.llm_url else None)
         self.listo = asyncio.Event()
         self._pendientes = 0
+        self._materiales: CatalogoMateriales | None = None
+        self._materiales_ts = 0.0
+        self.lectura = None
 
     # ------------------------------------------------------------------ latido
 
@@ -92,6 +115,39 @@ class Agente:
                 log.exception("No se pudo publicar el latido")
             proximo = max(proximo + self.cfg.latido_s, time.monotonic())   # si se atrasó, no sale en ráfaga
             await asyncio.sleep(proximo - time.monotonic())
+
+    # ------------------------------------------------------------------ datos para las órdenes
+
+    async def catalogo_materiales(self) -> CatalogoMateriales | None:
+        """Repuestos, stock de referencia, lista de materiales y tareas: de PostgreSQL (lo cargó mcp-datos); si
+        todavía no está, de `materiales.yaml` montado de solo lectura. Se relee cada 5 minutos."""
+        if self._materiales is not None and time.monotonic() - self._materiales_ts < 300:
+            return self._materiales
+        try:
+            repo = RepoCatalogo(self.lectura)
+            reps, tareas = await repo.repuestos(), await repo.tareas()
+            if reps and tareas:
+                self._materiales = CatalogoMateriales.desde_filas(reps, tareas)
+                self._materiales_ts = time.monotonic()
+                return self._materiales
+        except Exception as e:  # noqa: BLE001
+            log.warning("Catálogo de materiales no disponible en la base: %s", e)
+        try:
+            from pathlib import Path
+            self._materiales = CatalogoMateriales.desde_materiales(
+                cargar_materiales(Path(self.cfg.planta_datos_dir) / "materiales.yaml"))
+            self._materiales_ts = time.monotonic()
+        except Exception as e:  # noqa: BLE001
+            log.warning("Sin catálogo de materiales (%s): las órdenes quedan para revisión humana", e)
+        return self._materiales
+
+    async def estados_bombas(self) -> dict | None:
+        """Marcha, parada, mantenimiento o disparo de cada bomba (control de la planta). None si no responde."""
+        try:
+            return await asyncio.wait_for(self.api.estado_bombas(), 5)
+        except Exception as e:  # noqa: BLE001 — sin el dato, las reglas suponen que no hay reserva
+            log.warning("No se pudo leer el estado de las bombas: %s", e)
+            return None
 
     # ------------------------------------------------------------------ arranque
 
@@ -160,10 +216,56 @@ class Agente:
         self.procesador = ProcesadorNotas(self.db, self.api, self.stt, self.bus, catalogo,
                                           self.cfg.seguridad_objetivo_s, al_procesar=self.parte.encolar,
                                           contexto_sensores=detector.contexto_equipo)
+        # ---- Entrega 2: análisis, órdenes, fotos, cierres y Central de mantenimiento.
+        self.lectura = pool_lectura(c.database_url, c.tools_statement_timeout_ms, max_size=3)
+        await self.lectura.open(wait=True, timeout=30)
+        api_tools = ApiPlanta(c.planta_url, c.planta_timeout_s, intentos=1)   # los reintentos los hace el Ejecutor
+        # Retrieval léxico (BM25 en SQL) en el agente: el modelo de embeddings vive en mcp-datos. Las citas se
+        # verifican igual contra el corpus indexado.
+        buscador = Buscador(RepoRag(self.lectura), None, catalogo, usar_semantica=False)
+        memoria = RepoMemoria(self.db.pool)
+        ejecutor = Ejecutor(Fuentes(planta=api_tools, almacen=RepoCatalogo(self.lectura),
+                                    lecturas=LecturasLocales(self.lectura), buscador=buscador),
+                            registro(), registro=memoria)
+        repo_ordenes = RepoOrdenes(self.db.pool)
+        servicio = ServicioOrdenes(repo_ordenes, self.bus, self.catalogo_materiales, self.estados_bombas,
+                                   reloj=lambda: self.bus.ultimo_ts_planta)
+        await servicio.cargar()
+        vision = ClienteVision(c.nvidia_url, c.vision_modelo, c.nvidia_api_key) if c.nvidia_api_key else None
+        if vision is None:
+            log.warning("Sin NVIDIA_API_KEY: las fotos quedan sin analizar (la detección y la alerta no dependen de ellas)")
+
+        async def foto_procesada(url, resultado) -> None:
+            if not resultado.dano_estructural:
+                return
+            for o in await repo_ordenes.listar():
+                vistas = (o.analisis.get("sintomas") or {}).get("fotos") or []
+                if any(f.get("url") == url for f in vistas):
+                    await servicio.anotar(o.id, f"la foto {url}, analizada después de decidir, muestra daño "
+                                                f"estructural: {resultado.descripcion}")
+
+        fotos = AnalizadorFotos(repo_ordenes, self.api, vision, enlace_ok=lambda: self.enlace.ok,
+                                al_procesar=foto_procesada)
+        analizador = Analizador(ejecutor, self.llm if c.analisis_llm else None, repo_ordenes,
+                                ConstructorContexto(ejecutor, memoria, presupuesto=6000),
+                                otros_equipos=detector.ultimos_valores, timeout_llm_s=c.analisis_llm_timeout_s)
+        flujo = FlujoOrdenes(repo_ordenes, servicio, analizador, Revisor(ejecutor), self.catalogo_materiales,
+                             enlace_ok=lambda: self.enlace.ok, espera_fotos_s=c.ordenes_espera_fotos_s,
+                             deadline_s=c.ordenes_deadline_s, max_intentos=c.ordenes_max_intentos,
+                             usar_llm=c.analisis_llm, encolar_fotos=fotos.encolar, memoria=memoria)
+        detector.al_escalar = flujo.recibir
+        detector.en_trabajo = servicio.en_trabajo
+        self.procesador.al_alertar = flujo.recibir
+        cierres = ProcesadorCierres(repo_ordenes, servicio, self.api, self.stt, self.catalogo_materiales)
+        sincro = (SincronizadorCentral(repo_ordenes, servicio, c.central_url, c.central_token, c.central_cada_s)
+                  if c.central_url else None)
+
         for p in await self.db.publicaciones_pendientes():
             await self.bus.reencolar(p["clave"], p["topico"], _json(p["payload"]))
         await self.procesador.reanudar()
         await self.parte.reanudar()
+        await flujo.reanudar()
+        await cierres.reanudar()
 
         # Entrada: registro de todo lo que llega y reparto por tipo. Cierres y energía quedan registrados; sus
         # manejadores llegan en la E2. Los manejadores solo encolan: la recepción no espera al procesamiento.
@@ -171,6 +273,8 @@ class Agente:
         self.despachador = Despachador(self.bus.entrada, self.db)
         self.despachador.manejar(NotaRecorrida, lambda nota, rec: procesador.recibir(nota, rec.recibido_mono))
         self.despachador.manejar(RespuestaOperador, lambda resp, rec: parte.recibir_respuesta(resp))
+        self.despachador.manejar(NotaCierre, lambda nc, rec: cierres.recibir(nc))
+        self.despachador.manejar(EstadoEnergia, lambda en, rec: _energia(en))
         self.ingesta = IngestaSensores(self.bus.sensores, self.db, self.cfg.sensores_lote_max,
                                        self.cfg.sensores_lote_espera_s, al_recibir=detector.lecturas)
         tareas += [_supervisada("notas", self.procesador.trabajar),
@@ -178,7 +282,12 @@ class Agente:
                    _supervisada("parte-vigilar", self.parte.vigilar),
                    _supervisada("despachar", self.despachador.correr),
                    _supervisada("sensores", self.ingesta.correr),
-                   _supervisada("memoria-purga", self._purgar_memoria)]
+                   _supervisada("memoria-purga", self._purgar_memoria),
+                   _supervisada("ordenes", flujo.trabajar),
+                   _supervisada("cierres", cierres.trabajar),
+                   _supervisada("fotos", fotos.trabajar)]
+        if sincro is not None:
+            tareas.append(_supervisada("central", sincro.correr))
         if catalogo is None:
             tareas.append(_supervisada("catalogo", self._reintentar_catalogo))
         self.listo.set()
@@ -189,6 +298,11 @@ class Agente:
             for t in tareas:
                 t.cancel()
             await self.api.cerrar()
+            await api_tools.cerrar()
+            if sincro is not None:
+                await sincro.cerrar()
+            if self.lectura is not None:
+                await self.lectura.close()
             if self.llm is not None:
                 await self.llm.cerrar()
             if self.db:
@@ -212,6 +326,10 @@ def _supervisada(nombre: str, fabrica: Callable[[], Awaitable[None]], espera_max
             espera = min(espera * 2, espera_max_s)
 
     return asyncio.create_task(_correr(), name=nombre)
+
+
+async def _energia(e: EstadoEnergia) -> None:
+    log.info("Energía de la planta: %s (ts %s)", "hay" if e.hay_energia else "CORTADA", e.ts.isoformat())
 
 
 def _json(payload) -> str:

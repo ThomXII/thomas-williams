@@ -40,6 +40,15 @@ class ApiPlanta:
         r.raise_for_status()
         return r.json()
 
+    async def estado_bombas(self) -> dict[str, str]:
+        """Estado de marcha de cada bomba según el control de la planta: marcha | parada | mantenimiento | disparo.
+
+        Es la señal del sistema de control (la que ve el operador en la sala): de `/api/estado` se lee solo
+        `bombas[].estado`, nunca las fallas. La usan las reglas de aprobación para saber si hay reserva disponible."""
+        r = await self._get("/api/estado")
+        r.raise_for_status()
+        return {b["tag"]: b["estado"] for b in r.json().get("bombas", []) if b.get("tag") and b.get("estado")}
+
     async def historian(self, tag: str, variable: str, desde: datetime | None = None,
                         hasta: datetime | None = None) -> list[dict]:
         """Historial de un sensor (una muestra por minuto, hasta 45 días): `[{"ts": ..., "valor": ...}]`."""

@@ -34,8 +34,11 @@ class ProcesadorNotas:
     def __init__(self, db: Db, api: ApiPlanta, stt: Transcriptor, bus: BusPlanta,
                  equipos: CatalogoEquipos | None = None, objetivo_s: float = 30.0,
                  al_procesar: Callable[[str], Awaitable[None]] | None = None,
-                 contexto_sensores: Callable[[str | None, datetime], dict] | None = None):
+                 contexto_sensores: Callable[[str | None, datetime], dict] | None = None,
+                 al_alertar: Callable[[object, dict], Awaitable[None]] | None = None):
         self.db, self.api, self.stt, self.bus = db, api, stt, bus
+        # Lo que sigue a una alerta ya publicada (Entrega 2: la orden para reparar lo que la causó).
+        self.al_alertar = al_alertar
         self.equipos = equipos
         self.objetivo_s = objetivo_s
         # Lo que sigue con la nota ya transcripta (el parte por voz), en su propio trabajador.
@@ -119,15 +122,20 @@ class ProcesadorNotas:
                     sensores = self.contexto_sensores(equipo, nota.ts)
                 except Exception:  # noqa: BLE001 - el contexto es evidencia, no puede frenar la alerta
                     log.exception("Sin contexto de sensores para la alerta de %s", nota_id)
-            await self.db.guardar_evento(evento, {"detecciones": [d.__dict__ for d in detecciones],
-                                                  "transcripcion": texto, "fotos": nota.fotos,
-                                                  "sensores": sensores})
+            contexto = {"detecciones": [d.__dict__ for d in detecciones], "transcripcion": texto,
+                        "fotos": nota.fotos, "sensores": sensores}
+            await self.db.guardar_evento(evento, contexto)
             t_alerta = int((time.monotonic() - t0) * 1000)
             await self.db.actualizar_nota(nota_id, seguridad_codigo=",".join(d.codigo for d in detecciones),
                                           seguridad_evidencia=detecciones[0].evidencia, t_alerta_ms=t_alerta)
             nivel = logging.WARNING if t_alerta / 1000 > self.objetivo_s else logging.INFO
             log.log(nivel, "ALERTA %s en nota %s (%s) encolada a los %.1f s", evento.id, nota_id,
                     ",".join(d.codigo for d in detecciones), t_alerta / 1000)
+            if self.al_alertar is not None:
+                try:
+                    await self.al_alertar(evento, contexto)
+                except Exception:  # noqa: BLE001 - la alerta ya salió; lo que sigue no la puede frenar
+                    log.exception("Error en lo que sigue a la alerta %s", evento.id)
 
         await self.db.actualizar_nota(nota_id, estado="procesada")
         # El parte por voz sigue en su propio trabajador: la seguridad no espera al diálogo con el operador.

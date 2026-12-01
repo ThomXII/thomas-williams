@@ -40,7 +40,7 @@ def test_ciclo_de_una_orden():
             o.estado, o.motivo = "PendienteAprobacion", "sin stock"
             o = await r.transicionar(o, "Borrador", "reglas", o.motivo)
             assert o.version == 2
-            assert await r.consumo_yacimiento() == {"FC-CART-10": 48.0}            # reserva mientras está abierta
+            assert await r.consumo_yacimiento() == {}       # sin stock en el yacimiento: no reserva nada de ahí
             # Versión vieja: no pisa.
             vieja = orden(oid, "COR-EV-1", estado="Aprobada", version=1)
             with pytest.raises(ConflictoOrden):
@@ -50,7 +50,9 @@ def test_ciclo_de_una_orden():
                 with pytest.raises(psycopg.errors.CheckViolation):
                     await c.execute("UPDATE ordenes SET estado = 'Borrador' WHERE id = %s", (oid,))
             o.evento_ids.append("EV-2")
+            o.repuestos = [o.repuestos[0] | {"almacen": "yacimiento"}]
             o = await r.actualizar(o)
+            assert await r.consumo_yacimiento() == {"FC-CART-10": 48.0}            # reserva mientras está abierta
             leida = await r.obtener(oid)
             assert leida.estado == "PendienteAprobacion" and leida.evento_ids == ["EV-1", "EV-2"]
             assert leida.analisis["ts"] == str(T)                                 # JSON con fechas

@@ -374,9 +374,9 @@ docker run -d --rm --name pg-prueba -p 55432:5432 -e POSTGRES_PASSWORD=prueba pg
 PG_PRUEBA_URL=postgresql://postgres:prueba@localhost:55432/postgres pytest tests/integracion -v
 ```
 
-Al 2026-11-26: 458 pruebas pasan sin la base y 15 se saltean (las de PostgreSQL real y la de reconexión MQTT, que
-necesita un broker). Las de órdenes contra PostgreSQL (`tests/integracion/test_ordenes_postgres.py`) son nuevas y
-todavía no se corrieron contra una base real.
+Al 2026-12-01: 458 pruebas pasan sin la base y 15 se saltean (las de PostgreSQL real y la de reconexión MQTT, que
+necesita un broker). Contra `pgvector/pgvector:pg16` real, `tests/integracion` da 14 pasan y 1 se saltea (la de
+reconexión MQTT, que necesita el broker descartable).
 
 Retrieval contra la suite oficial (indexa el corpus con el modelo local y llama a `corpus.evaluar.evaluar`):
 

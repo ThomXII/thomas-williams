@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import logging
 import os
 
 import uvicorn
@@ -12,8 +11,8 @@ from .app import crear_app
 
 
 def main() -> None:
-    logging.basicConfig(level=os.environ.get("LOG_LEVEL", "INFO"),
-                        format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    from ..observabilidad import logs
+    logs.configurar(os.environ.get("LOG_LEVEL", "INFO"), os.environ.get("LOG_FORMATO", "json"), servicio="central")
     ruta = os.environ.get("CENTRAL_DB", "/datos/central.sqlite3")
     os.makedirs(os.path.dirname(ruta) or ".", exist_ok=True)
     app = crear_app(AlmacenCentral(ruta), os.environ.get("CENTRAL_TOKEN") or None)

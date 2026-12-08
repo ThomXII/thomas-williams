@@ -165,7 +165,7 @@ class RepoPartes:
         async with self.pool.connection() as c:
             await c.execute(
                 """INSERT INTO llm_llamadas (nota_id, proposito, modelo, intento, ok, tokens_entrada, tokens_salida,
-                                             ms, error)
-                   VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)""",
+                                             ms, error, prompt)
+                   VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)""",
                 (nota_id, llamada.proposito, llamada.modelo, llamada.intento, llamada.ok, llamada.tokens_entrada,
-                 llamada.tokens_salida, llamada.ms, llamada.error))
+                 llamada.tokens_salida, llamada.ms, llamada.error, getattr(llamada, "prompt", None)))

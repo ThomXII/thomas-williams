@@ -11,6 +11,9 @@ Entrega 2: los escalados y las alertas S1/S3 siguen al workflow de órdenes (`or
 `ordenes/cierres.py`, las fotos al modelo de visión (`ordenes/fotos.py`) y las decisiones de las personas llegan de la
 Central de mantenimiento por el enlace (`ordenes/sincronizacion.py`). Todo escribe sobre órdenes por un único camino:
 `ordenes/servicio.py`.
+
+Entrega final: al arrancar se carga y valida el manifiesto (`versionado.py`: modelos y versión de cada prompt), los
+logs salen en JSON con correlation ID, y la tarea `observabilidad` baja trazas, auditoría y métricas a PostgreSQL.
 """
 
 from __future__ import annotations
@@ -19,7 +22,6 @@ import asyncio
 import contextlib
 import logging
 import signal
-import sys
 import time
 from collections.abc import Awaitable, Callable
 from datetime import datetime, timezone
@@ -55,7 +57,10 @@ from .procesamiento.notas import ProcesadorNotas
 from .procesamiento.parte import AgenteParte, ConfigParte
 from .procesamiento.stt import Transcriptor
 from .rag.buscador import Buscador
+from .observabilidad import auditoria, logs
+from .observabilidad.exportador import ExportadorDb
 from .rag.repositorio import RepoRag
+from . import versionado
 
 log = logging.getLogger("sistema")
 
@@ -82,6 +87,7 @@ class Agente:
         self._materiales: CatalogoMateriales | None = None
         self._materiales_ts = 0.0
         self.lectura = None
+        self.manifiesto_id: str | None = None
 
     # ------------------------------------------------------------------ latido
 
@@ -277,7 +283,8 @@ class Agente:
         self.despachador.manejar(EstadoEnergia, lambda en, rec: _energia(en))
         self.ingesta = IngestaSensores(self.bus.sensores, self.db, self.cfg.sensores_lote_max,
                                        self.cfg.sensores_lote_espera_s, al_recibir=detector.lecturas)
-        tareas += [_supervisada("notas", self.procesador.trabajar),
+        tareas += [_supervisada("observabilidad", ExportadorDb(self.db.pool, version=self.manifiesto_id).correr),
+                   _supervisada("notas", self.procesador.trabajar),
                    _supervisada("parte", self.parte.trabajar),
                    _supervisada("parte-vigilar", self.parte.vigilar),
                    _supervisada("despachar", self.despachador.correr),
@@ -337,12 +344,27 @@ def _json(payload) -> str:
     return payload if isinstance(payload, str) else json.dumps(payload, ensure_ascii=False)
 
 
+def preparar_version(cfg: Config) -> versionado.Manifiesto:
+    """Carga y valida el manifiesto; si la configuración en uso no coincide, queda dicho (log y auditoría)."""
+    m = versionado.cargar()
+    versionado.validar(m)
+    auditoria.fijar_version(m.id, m.hash)
+    distintos = versionado.diferencias_con_config(m, cfg)
+    log.info("Manifiesto %s (hash %s)", m.id, m.hash, extra={"datos": {"manifiesto": m.id, "hash": m.hash,
+                                                                       "prompts": m.datos.get("prompts")}})
+    if distintos:
+        log.warning("La configuración no coincide con el manifiesto %s: %s", m.id, distintos)
+        auditoria.auditar("version.desvio", actor="sistema", objeto=m.id, resultado="config_distinta",
+                          detalle={rol: {"manifiesto": a, "config": b} for rol, (a, b) in distintos.items()})
+    return m
+
+
 async def _main() -> None:
     cfg = config()
-    logging.basicConfig(level=cfg.log_level, stream=sys.stdout,
-                        format="%(asctime)s %(levelname)s %(name)s: %(message)s")
-    logging.getLogger("httpx").setLevel(logging.WARNING)   # la sonda del enlace y la API ensucian el log
+    m = versionado.cargar()
+    logs.configurar(cfg.log_level, cfg.log_formato, servicio="agente", version=f"{m.id}+{m.hash}")
     agente = Agente(cfg)
+    agente.manifiesto_id = preparar_version(cfg).id
     tarea = asyncio.create_task(agente.correr())
     loop = asyncio.get_running_loop()
     for sig in (signal.SIGTERM, signal.SIGINT):

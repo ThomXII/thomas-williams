@@ -20,6 +20,7 @@ import argparse
 import asyncio
 import random
 import sys
+import time
 from collections import Counter
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -44,7 +45,7 @@ def es_pregunta(m) -> bool:
 
 
 async def correr(repo_planta: Path, recorridas: int, semilla: int, verbose: bool,
-                 primer_intento: bool = False) -> None:
+                 primer_intento: bool = False, imprimir: bool = True) -> dict:
     import yaml
     sys.path.insert(0, str(repo_planta / "planta" / "sim"))
     from planta_sim import dialogo
@@ -73,8 +74,11 @@ async def correr(repo_planta: Path, recorridas: int, semilla: int, verbose: bool
     agente = AgenteParte(repo, api, bus, cat, Historial(api))
     respondidos: set[str] = set()
     evaluaciones: dict[str, list[dict]] = {}
+    latencias: list[float] = []
     for n in notas:
+        t_nota = time.perf_counter()
         await agente.procesar_nota(n["id"])
+        latencias.append(time.perf_counter() - t_nota)
         # Diálogo: el operador contesta cada mensaje que espera respuesta, hasta que no quede ninguno.
         while True:
             pendientes = [m for m in bus.tablet() if m.espera_respuesta and m.id not in respondidos]
@@ -103,6 +107,17 @@ async def correr(repo_planta: Path, recorridas: int, semilla: int, verbose: bool
     def pct(a, b):
         return f"{len(a)}/{len(b)} ({100 * len(a) / len(b):.0f} %)" if b else "sin casos"
 
+    def r(a, b):
+        return round(len(a) / len(b), 3) if b else None
+
+    resultado = {"notas": total, "recorridas": recorridas, "semilla": semilla,
+                 "A1": r(con_borrador, list(verdad)), "A2": r(primero, list(verdad)), "A3": r(final, list(verdad)),
+                 "A4a": r([i for i in ambiguas if preguntas[i]], ambiguas),
+                 "A4b": r([i for i in claras if not preguntas[i]], claras),
+                 "latencia_borrador_s": sorted(latencias)}
+    if not imprimir:
+        return resultado
+
     print(f"Notas: {total} en {recorridas} recorridas · ambiguas {len(ambiguas)} · con lecturas numéricas "
           f"{len(medibles)}")
     print(f"A1 cobertura (borrador en la tablet)    {pct(con_borrador, list(verdad))}")
@@ -126,6 +141,7 @@ async def correr(repo_planta: Path, recorridas: int, semilla: int, verbose: bool
         print(f"    esperado: {[(x['tag'], x['variable'], x['valor'], x['unidad']) for x in verdad[i]['items']]}")
         for e in evaluaciones.get(i, []):
             print(f"    {e['mensaje']}: {e['respuesta']}  problemas={e.get('problemas')}")
+    return resultado
 
 
 def main() -> None:

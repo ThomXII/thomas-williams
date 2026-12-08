@@ -136,3 +136,43 @@ def buscar_patrones(s, historial: list[dict], recientes: list[dict], ahora: date
                 f"({', '.join(_cita(o) for o in ordenes)})", [_cita(o) for o in ordenes],
                 accion=["T-B-ACE", NO_ESTANDAR]))
     return patrones
+
+
+# ------------------------------------------------------------------------------------------------ falla de una orden
+
+# Tarea → falla que resuelve (docs/fallas.md del repo oficial). Las de inspección no dicen la falla por sí solas.
+FALLA_DE_TAREA = {"T-B-EMP": "F01", "T-B-VAL": "F02", "T-B-ROD": "F03", "T-B-ACE": "F04", "T-B-COR": "F05",
+                  "T-B-ALI": "F06", "T-F-CAR": "F07", "T-I-CAL": "F10"}
+_ROTO = re.compile(r"\broto\b|\brotura\b|\bpartid|\b(?:fuera|salido) del asiento|\bsin filtrar\b|"
+                   r"\bcayo\b.{0,30}diferencial|diferencial.{0,30}\b(?:cayo|bajo de golpe)")
+_VIBRA_SIGUE = re.compile(r"\bvibr\w*.{0,20}\b(?:sigue|no se fue)")   # cambió válvulas y siguió vibrando
+_RODAMIENTO = re.compile(r"\brodamient|\bcigu?en")
+
+
+def inferir_falla(o: dict) -> str | None:
+    """La falla real de una orden del historial cuando `codigo_falla` no está cargado (casi la mitad).
+
+    Primero la tarea (que viene bien); el texto libre corrige los casos que la tarea no distingue: el cartucho roto
+    (F08) y la cavitación (F09) que se resolvieron cambiando cartuchos, el acople (F06) detrás de una vibración o de
+    un cambio de válvulas, y el rodamiento (F03) detrás de una inspección de vibraciones. Se mide contra
+    `historial_verdad.json` en la evaluación (`evaluacion/evaluar.py`)."""
+    t = _texto(o)
+    tareas = list(o.get("tareas") or [])
+    if "T-F-CAR" in tareas:
+        if _ROTO.search(t):
+            return "F08"
+        if _CAVITA.search(t):
+            return "F09"
+        return "F07"
+    if _ACOPLE.search(t) or _VIBRA_VUELVE.search(t) or _VIBRA_SIGUE.search(t):
+        return "F06"
+    for tarea in tareas:
+        if tarea in FALLA_DE_TAREA:
+            return FALLA_DE_TAREA[tarea]
+    if _CAVITA.search(t):
+        return "F09"
+    if _RODAMIENTO.search(t):
+        return "F03"
+    if _RETEN.search(t) or "aceite" in t:
+        return "F04"
+    return None

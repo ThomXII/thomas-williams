@@ -92,6 +92,7 @@ class Config(BaseSettings):
     vision_modelo: str = "meta/llama-3.2-11b-vision-instruct"
 
     log_level: str = "INFO"
+    log_formato: str = Field(default="json", pattern="^(json|texto)$")   # logs estructurados (5.3)
 
     @field_validator("vision_modelo")
     @classmethod

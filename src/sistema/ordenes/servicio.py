@@ -29,6 +29,8 @@ from ..dominio.certificacion import CierreDeclarado, OrdenCertificable, certific
 from ..dominio.materiales import CatalogoMateriales
 from ..dominio.ordenes import EntradaReglas, RepuestoOrden, evaluar_reglas
 from ..dominio.ids import clave_publicacion
+from ..observabilidad import metricas
+from ..observabilidad.auditoria import auditar
 from .modelo import Orden
 from .repositorio import ConflictoOrden
 
@@ -170,6 +172,12 @@ class ServicioOrdenes:
             o.aprobada_ts = o.ts
         o = await self.repo.transicionar(o, de, "reglas", o.motivo)
         await self.publicar(o)
+        metricas.contador("ordenes_decididas", estado=o.estado)
+        auditar("orden.reglas", actor="reglas:aprobacion", objeto=o.id, resultado=o.estado,
+                detalle={"equipo": o.equipo, "tareas": o.tareas, "ejecutor": o.ejecutor, "costo_usd": o.costo_usd,
+                         "repuestos": o.repuestos, "reglas": dec.reglas, "motivo": o.motivo,
+                         "revision_humana": list(revision), "estados_bombas": estados},
+                correlacion_id=o.correlacion_id)
         log.warning("Orden %s %s en %s %s%s", o.id, o.estado, o.equipo, o.tareas,
                     f": {o.motivo}" if o.motivo else "")
         return o
@@ -252,6 +260,10 @@ class ServicioOrdenes:
             except ConflictoOrden as e:
                 return False, str(e)
             await self.publicar(o)
+            auditar("orden.decision", actor=f"{ROLES[accion]}:{quien}", objeto=o.id, resultado=o.estado,
+                    detalle={"decision_id": dec.get("id"), "accion": accion, "de": de, "motivo": motivo,
+                             "habilita": o.habilita, "monto_usd": o.monto_habilita_usd},
+                    correlacion_id=o.correlacion_id)
             log.warning("Decisión %s sobre %s: %s → %s", accion, o.id, de, o.estado)
             return True, f"{o.id} {de} → {o.estado}"
 
@@ -286,5 +298,8 @@ class ServicioOrdenes:
             o = await self.repo.transicionar(o, de, f"cierre:{cierre.get('tecnico', '')}",
                                              f"{len(diferencias)} diferencias" if diferencias else "sin diferencias")
             await self.publicar(o)
+            auditar("orden.cierre", actor=f"cierre:{cierre.get('tecnico', '')}", objeto=o.id, resultado=o.estado,
+                    detalle={"diferencias": diferencias, "certificacion_sugerida": (o.certificacion or {}).get("sugerido")},
+                    correlacion_id=o.correlacion_id)
             log.warning("Orden %s Ejecutada (%s diferencias)", o.id, len(diferencias))
             return o

@@ -37,6 +37,9 @@ from ..dominio import tendencia_filtros
 from ..dominio.equipos import CatalogoEquipos
 from ..dominio.parte import Fila
 from ..dominio.variables import VARIABLES
+from ..observabilidad import metricas
+from ..observabilidad.auditoria import auditar
+from ..observabilidad.contexto import con_correlacion, correlacion_de_nota
 
 log = logging.getLogger(__name__)
 
@@ -323,6 +326,16 @@ class DetectorPlanta:
 
     async def _publicar(self, evento: EventoSistema, contexto: dict) -> None:
         """Primero la evidencia en la base, después la publicación (idempotente por id)."""
+        nota = (evento.nota_ids or [None])[0]
+        with con_correlacion(correlacion_de_nota(nota) if nota else f"COR-{evento.id}"):
+            tipo = evento.tipo.value if hasattr(evento.tipo, "value") else str(evento.tipo)
+            metricas.contador("eventos_publicados", tipo=tipo)
+            auditar("deteccion.clasificar", actor="reglas:deteccion", objeto=evento.equipo, resultado=tipo,
+                    detalle={"evento_id": evento.id, "origen": evento.origen, "resumen": evento.resumen,
+                             "motivos": (contexto or {}).get("motivos"), "regla": (contexto or {}).get("regla")})
+            await self._publicar_evento(evento, contexto)
+
+    async def _publicar_evento(self, evento: EventoSistema, contexto: dict) -> None:
         if self.db is not None:
             try:
                 await self.db.guardar_evento(evento, contexto)

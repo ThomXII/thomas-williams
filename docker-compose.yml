@@ -58,6 +58,7 @@ services:
 
   agente:
     <<: *planta
+    image: sistema-pia3-agente:${VERSION:-3.0.0}     # rollback: VERSION=2.0.0 docker compose up -d
     build:
       context: .
       dockerfile: docker/agente.Dockerfile
@@ -74,6 +75,10 @@ services:
       LLM_URL: http://llm:11434/v1
       LLM_MODELO: ${LLM_MODELO:-qwen2.5:1.5b-instruct}
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      # Entrega final: logs JSON (una línea por evento, con correlacion_id) y versión de prompts y modelos. Rollback de
+      # prompts y modelos sin reconstruir: MANIFIESTO=pia3-2.0.0 (docs/produccion.md).
+      LOG_FORMATO: ${LOG_FORMATO:-json}
+      MANIFIESTO: ${MANIFIESTO:-}
       # Entrega 2: Central de mantenimiento (por el enlace) y modelo de visión de NVIDIA (nube, por el enlace).
       CENTRAL_URL: ${CENTRAL_URL:-http://central:8200}
       CENTRAL_TOKEN: ${CENTRAL_TOKEN:-}
@@ -93,6 +98,7 @@ services:
 
   llm:
     <<: *planta
+    image: sistema-pia3-llm:${VERSION:-3.0.0}     # rollback: VERSION=2.0.0 docker compose up -d
     build:
       context: .
       dockerfile: docker/llm.Dockerfile
@@ -112,6 +118,7 @@ services:
   # Tools de solo lectura por MCP (streamable HTTP en http://mcp-datos:8000/mcp, solo planta-lan) y el RAG.
   mcp-datos:
     <<: *planta
+    image: sistema-pia3-mcp-datos:${VERSION:-3.0.0}     # rollback: VERSION=2.0.0 docker compose up -d
     build:
       context: .
       dockerfile: docker/mcp.Dockerfile
@@ -123,6 +130,7 @@ services:
       MCP_TOKEN: ${MCP_TOKEN:-}
       RAG_HILOS: "1"
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      LOG_FORMATO: ${LOG_FORMATO:-json}
     volumes:
       - ${PLANTA_DATOS:-../academia2026-tp/datos}:/planta/datos:ro
     depends_on:
@@ -141,6 +149,7 @@ services:
   # Central de mantenimiento (oficina, fuera de la PC de planta): web, API y CLI del planificador, supervisor e
   # inspector. Guarda sus datos en un volumen propio (SQLite).
   central:
+    image: sistema-pia3-central:${VERSION:-3.0.0}     # rollback: VERSION=2.0.0 docker compose up -d
     build:
       context: .
       dockerfile: docker/central.Dockerfile
@@ -151,6 +160,7 @@ services:
     environment:
       CENTRAL_TOKEN: ${CENTRAL_TOKEN:-}
       LOG_LEVEL: ${LOG_LEVEL:-INFO}
+      LOG_FORMATO: ${LOG_FORMATO:-json}
     volumes:
       - central-datos:/datos
     restart: unless-stopped

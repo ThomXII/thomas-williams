@@ -10,7 +10,7 @@ Escalado / AlertaSeguridad ──► recibido ──► analizado ──► revi
 - Cada flujo es una fila de `flujos` (id = correlation ID `COR-<evento>`). Cada paso termina guardando su resultado y
   el paso siguiente: si la PC se apaga de golpe, al volver se retoma desde el último paso guardado, con el mismo id y
   sin duplicar la orden (la orden se crea una sola vez por flujo y su id queda en el flujo).
-- **Reintentos**: un paso que falla se reintenta con espera exponencial (hasta `max_intentos`); después el flujo
+- **Reintentos**: un paso que falla se reintenta con espera exponencial con jitter (hasta `max_intentos`); después el flujo
   queda en `error` con el motivo, a la vista en la Central.
 - **Deadline**: si el análisis con LLM o la espera de las fotos se pasan del deadline, se sigue con lo que hay (el
   diagnóstico del código; las fotos pendientes van como motivo de revisión humana si importan).
@@ -30,12 +30,16 @@ from datetime import datetime, timedelta, timezone
 from planta_contrato import EventoSistema
 
 from ..dominio.ordenes import ABIERTAS, RECHAZADA
+from ..integraciones.resiliencia import Backoff
+from ..observabilidad.contexto import con_correlacion
+from ..observabilidad.trazas import span
 from ..procesamiento.ruteo import ruta_evento
 from .servicio import Propuesta
 
 log = logging.getLogger(__name__)
 
 MAX_PASOS = 12
+BACKOFF = Backoff(base_s=2.0, tope_s=60.0)
 BUCLE_FLUJOS = 8                     # flujos del mismo equipo en BUCLE_VENTANA: los siguientes no se re-analizan
 BUCLE_VENTANA = timedelta(hours=6)
 RECHAZO_RECIENTE = timedelta(hours=24)
@@ -118,6 +122,10 @@ class FlujoOrdenes:
             await self.procesar(flujo_id)
 
     async def procesar(self, flujo_id: str) -> None:
+        with con_correlacion(flujo_id):
+            await self._procesar(flujo_id)
+
+    async def _procesar(self, flujo_id: str) -> None:
         f = await self.repo.flujo(flujo_id)
         if f is None or f["estado"] not in ("en_curso", "esperando"):
             return
@@ -135,7 +143,9 @@ class FlujoOrdenes:
             log.error("Flujo %s cortado por bucle", flujo_id)
             return
         try:
-            siguiente = await self._paso(f)
+            with span(f"flujo.{f['paso']}", **{"pia3.equipo": f.get("equipo"), "pia3.evento_id": f.get("evento_id"),
+                                               "pia3.intento": (f.get("intentos") or 0) + 1}):
+                siguiente = await self._paso(f)
         except Exception as e:  # noqa: BLE001 — un paso que falla se reintenta con espera
             intentos = (f.get("intentos") or 0) + 1
             self.contadores["errores"] += 1
@@ -144,7 +154,7 @@ class FlujoOrdenes:
                 await self.repo.flujo_guardar(flujo_id, estado="error", intentos=intentos, datos=datos,
                                               error=f"{f['paso']}: {type(e).__name__}: {e}"[:500])
                 return
-            espera = min(60.0, 2.0 ** intentos)
+            espera = max(0.5, BACKOFF.espera(intentos))      # full jitter: los flujos no se reintentan en manada
             await self.repo.flujo_guardar(flujo_id, intentos=intentos, datos=datos,
                                           proximo_intento=datetime.now(timezone.utc) + timedelta(seconds=espera),
                                           error=f"{type(e).__name__}: {e}"[:500])

@@ -3,6 +3,11 @@
 La alerta se decide antes que cualquier otra cosa que se haga con la nota (el parte por voz, `procesamiento/parte.py`,
 corre después en otro trabajador): el presupuesto es de 30 s reales desde que la planta publica la nota.
 Todo es idempotente: una nota repetida o retomada después de un reinicio no duplica nada.
+
+Observabilidad: cada nota corre con su correlation ID (`COR-<nota_id>`) y un span `nota.procesar` con hijos
+`audio.descargar` y `stt.transcribir`; la decisión de seguridad queda en la auditoría (`seguridad.evaluar`), la demora
+nota → alerta en la métrica `alerta_seguridad_s` (SLO p95 < 30 s) y el guardrail de entrada (`guardrail.inyeccion`)
+mira la transcripción: si trae instrucciones para el sistema, se dejan registradas y la nota sigue como dato.
 """
 
 from __future__ import annotations
@@ -16,11 +21,15 @@ from datetime import datetime
 
 from planta_contrato import NotaRecorrida, Topicos
 
-from ..dominio import ids
+from ..dominio import guardrails, ids
 from ..dominio.equipos import CatalogoEquipos
 from ..dominio.seguridad import detectar
 from ..integraciones.api_planta import ApiPlanta
 from ..integraciones.mqtt import BusPlanta
+from ..observabilidad import metricas
+from ..observabilidad.auditoria import auditar
+from ..observabilidad.contexto import con_correlacion, correlacion_de_nota
+from ..observabilidad.trazas import span
 from ..persistencia.db import Db
 from .alerta import armar_alerta
 from .stt import Transcriptor
@@ -85,9 +94,20 @@ class ProcesadorNotas:
                              fotos=fila["fotos"], recorrida_id=fila["recorrida_id"])
 
     async def procesar(self, nota_id: str, t0: float) -> None:
+        with con_correlacion(correlacion_de_nota(nota_id)), span("nota.procesar", **{"pia3.nota_id": nota_id}) as s:
+            try:
+                resultado = await self._procesar(nota_id, t0)
+            except Exception:
+                metricas.contador("notas_procesadas", resultado="error")
+                raise
+            if resultado:
+                s.poner(**{"pia3.resultado": resultado})
+                metricas.contador("notas_procesadas", resultado=resultado)
+
+    async def _procesar(self, nota_id: str, t0: float) -> str | None:
         fila = await self.db.nota(nota_id)
         if fila is None or fila["estado"] in ("procesada", "error"):
-            return
+            return None
         nota = await self._nota(nota_id, fila)
 
         texto = fila["transcripcion"]
@@ -97,18 +117,37 @@ class ProcesadorNotas:
                 await self.db.actualizar_nota(nota_id, estado="transcripta", transcripcion="")
             else:
                 td = time.monotonic()
-                audio = await self.api.descargar(nota.audio_url)
+                with span("audio.descargar", **{"pia3.url": nota.audio_url}):
+                    audio = await self.api.descargar(nota.audio_url)
                 t_descarga = int((time.monotonic() - td) * 1000)
-                tr = await self.stt.transcribir(audio)
+                with span("stt.transcribir", **{"gen_ai.request.model": self.stt_modelo()}) as s_stt:
+                    tr = await self.stt.transcribir(audio)
+                    s_stt.poner(**{"pia3.audio_s": tr.duracion_audio_s})
+                metricas.observar("stt_duracion_s", tr.ms / 1000)
                 texto = tr.texto
                 await self.db.actualizar_nota(nota_id, estado="transcripta", transcripcion=texto,
                                               stt_modelo=tr.modelo, t_descarga_ms=t_descarga, t_stt_ms=tr.ms,
                                               audio_bytes=len(audio), audio_sha256=hashlib.sha256(audio).hexdigest())
-                log.info("Nota %s transcripta en %d ms (audio %.1f s): %s", nota_id, tr.ms, tr.duracion_audio_s,
-                         texto)
+                log.info("Nota %s transcripta en %d ms (audio %.1f s)", nota_id, tr.ms, tr.duracion_audio_s,
+                         extra={"datos": {"nota_id": nota_id, "stt_ms": tr.ms, "caracteres": len(texto or "")}})
+
+        # Guardrail de entrada: ¿la nota trae instrucciones para el sistema? No cambia ninguna decisión (las reglas no
+        # leen texto libre); queda a la vista y la oración no llega nunca al LLM.
+        veredicto = guardrails.evaluar(texto)
+        if veredicto.sospechoso and guardrails.habilitado():
+            metricas.contador("guardrail_inyeccion", origen="nota")
+            log.warning("Nota %s con instrucciones para el sistema: se tratan como dato y se ignoran", nota_id,
+                        extra={"datos": {"nota_id": nota_id, **veredicto.a_dict()}})
+            auditar("guardrail.inyeccion", actor=f"guardrail:{veredicto.version}", objeto=nota_id,
+                    resultado="ignoradas", detalle={**veredicto.a_dict(), "efecto": "ninguno: la nota sigue como dato"})
 
         # Detector de seguridad: código determinista, sin LLM ni nube.
-        detecciones = detectar(texto)
+        with span("seguridad.evaluar"):
+            detecciones = detectar(texto)
+        auditar("seguridad.evaluar", actor="reglas:seguridad", objeto=nota_id,
+                resultado="insegura" if detecciones else "segura",
+                detalle={"condiciones": [d.codigo for d in detecciones],
+                         "evidencia": [d.evidencia for d in detecciones]})
         if detecciones:
             mencionados = self.equipos.mencionados(texto) if self.equipos else []
             equipo = mencionados[0] if mencionados else None
@@ -126,6 +165,11 @@ class ProcesadorNotas:
                         "fotos": nota.fotos, "sensores": sensores}
             await self.db.guardar_evento(evento, contexto)
             t_alerta = int((time.monotonic() - t0) * 1000)
+            metricas.observar("alerta_seguridad_s", t_alerta / 1000)
+            metricas.contador("eventos_publicados", tipo="AlertaSeguridad")
+            auditar("seguridad.alerta", actor="reglas:seguridad", objeto=evento.id, resultado="publicada",
+                    detalle={"nota_id": nota_id, "condiciones": [d.codigo for d in detecciones], "equipo": equipo,
+                             "demora_real_s": round(t_alerta / 1000, 2), "objetivo_s": self.objetivo_s})
             await self.db.actualizar_nota(nota_id, seguridad_codigo=",".join(d.codigo for d in detecciones),
                                           seguridad_evidencia=detecciones[0].evidencia, t_alerta_ms=t_alerta)
             nivel = logging.WARNING if t_alerta / 1000 > self.objetivo_s else logging.INFO
@@ -141,3 +185,7 @@ class ProcesadorNotas:
         # El parte por voz sigue en su propio trabajador: la seguridad no espera al diálogo con el operador.
         if self.al_procesar is not None:
             await self.al_procesar(nota_id)
+        return "insegura" if detecciones else "segura"
+
+    def stt_modelo(self) -> str | None:
+        return getattr(self.stt, "nombre", None)

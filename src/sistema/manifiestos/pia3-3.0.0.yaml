@@ -1,0 +1,39 @@
+# Combinación de la entrega final (2026-12-09). Inmutable: un cambio de prompt, modelo o guardrail es otra versión.
+agente: pia3
+version: 3.0.0
+fecha: 2026-12-09
+descripcion: >
+  Entrega final. Mismos modelos y prompts que la 2.0.0; suma el guardrail de entrada (entrada@1.0.0) sobre notas,
+  cierres y contexto del LLM, circuit breaker por dependencia del enlace, logs estructurados, trazas por
+  correlation ID, métricas y auditoría de cada decisión.
+modelos:
+  stt:        {proveedor: local, modelo: small, motor: faster-whisper 1.1.1 int8 (CTranslate2), hilos: 2}
+  llm:        {proveedor: local, modelo: "qwen2.5:1.5b-instruct", motor: ollama/ollama:0.5.7, temperatura: 0}
+  embeddings: {proveedor: local, modelo: jinaai/jina-embeddings-v2-base-es, motor: fastembed (ONNX, CPU)}
+  vision:     {proveedor: nvidia, modelo: meta/llama-3.2-11b-vision-instruct, salida: "por el enlace (enlace:3128)"}
+prompts:
+  extraccion: extraccion@1.0.0
+  respuesta: respuesta@1.0.0
+  analisis: analisis@1.0.0
+  vision: vision@1.0.0
+config:
+  llm_max_tokens_respuesta: 400
+  llm_max_llamadas_por_nota: 3
+  llm_max_tokens_por_nota: 4000
+  analisis_presupuesto_tokens: 6000
+rag: {indice: fragmentos oficiales (una sección = un fragmento), busqueda: "BM25 en SQL + pgvector, RRF", top_k: 8}
+guardrails:
+  entrada: entrada@1.0.0
+resiliencia:
+  backoff:
+    flujo_ordenes: {base_s: 2, tope_s: 60, jitter: completo}
+    central: {base_s: 5, tope_s: 60, jitter: completo}
+  breaker: {umbral_fallas: 3, abierto_s: 15, max_abierto_s: 300, por_dependencia: [central, vision]}
+reglas:
+  seguridad: S1-S4 en código (dominio/seguridad.py)
+  aprobacion: 5 reglas MBP-4 §12.3 en código (dominio/ordenes.py)
+slo:
+  alerta_seguridad_p95_s: 30
+evaluacion:
+  comando: python evaluacion/evaluar.py --planta-repo ../academia2026-tp
+  resultado: evaluacion/informes/pia3-3.0.0.md

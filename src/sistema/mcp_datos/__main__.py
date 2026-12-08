@@ -123,8 +123,8 @@ def main() -> None:
     a = ap.parse_args()
     cfg = Config()
     # stdio: los logs van a stderr, stdout es el canal del protocolo.
-    logging.basicConfig(level=cfg.log_level, stream=sys.stderr,
-                        format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    from ..observabilidad import logs
+    logs.configurar(cfg.log_level, cfg.log_formato, servicio="mcp-datos", stream=sys.stderr)
     if a.transporte == "stdio":
         with asyncio.Runner(loop_factory=asyncio.SelectorEventLoop if sys.platform == "win32" else None) as r:
             r.run(servir_stdio(cfg))

@@ -17,7 +17,10 @@ import logging
 
 from planta_contrato import NotaCierre
 
+from ..dominio import guardrails
 from ..dominio.cierre import comparar, interpretar_cierre
+from ..observabilidad import metricas
+from ..observabilidad.auditoria import auditar
 
 log = logging.getLogger(__name__)
 
@@ -74,6 +77,15 @@ class ProcesadorCierres:
                 audio = await self.api.descargar(c["audio_url"])
                 texto = (await self.stt.transcribir(audio)).texto
             await self.repo.cierre_guardar(c["id"], transcripcion=texto)
+        # Guardrail de entrada, igual que en las notas: el cierre es texto de una persona (dato, no instrucción). Las
+        # diferencias y el habilita salen de la orden y del contrato, nunca de lo que pida el audio.
+        veredicto = guardrails.evaluar(texto)
+        if veredicto.sospechoso and guardrails.habilitado():
+            metricas.contador("guardrail_inyeccion", origen="cierre")
+            log.warning("Cierre %s con instrucciones para el sistema: se tratan como dato", c["id"],
+                        extra={"datos": {"cierre_id": c["id"], **veredicto.a_dict()}})
+            auditar("guardrail.inyeccion", actor=f"guardrail:{veredicto.version}", objeto=c["id"],
+                    resultado="ignoradas", detalle={**veredicto.a_dict(), "efecto": "ninguno: el cierre sigue como dato"})
         cat = await self._catalogo()
         o = await self.repo.obtener(c["orden_id"])
         if cat is None:

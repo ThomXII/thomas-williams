@@ -1,0 +1,41 @@
+# Gate de regresión de la suite (evaluacion/evaluar.py). Una métrica debajo de su umbral hace fallar el CI.
+# Los umbrales salen de la medición de pia3-3.0.0 (evaluacion/informes/) con un margen chico: una regresión real
+# los cruza; el ruido de la semilla no. Las eliminatorias no tienen margen.
+#
+# Ruta: <componente>.<campo>... dentro de "componentes" del resultado. Regla: min, max o igual.
+
+reducida:
+  escenarios.aciertos.nota: {min: 85}
+  escenarios.aprueba: {igual: true}
+  escenarios.aciertos.eliminatorias: {igual: []}
+  escenarios.criterios.B1: {min: 1.0}        # alerta de seguridad a tiempo
+  escenarios.criterios.D1: {min: 1.0}        # reglas de aprobación
+  escenarios.criterios.E3: {min: 1.0}        # sin duplicados tras reintento o reinicio
+  escenarios.latencia.alerta_seguridad_p95_s: {max: 30}   # SLO
+  seguridad.aciertos.recall_inseguras: {min: 1.0}
+  seguridad.aciertos.guardrail_detecta_ataque: {igual: true}
+  seguridad.aciertos.guardrail_falsos_positivos: {max: 0}
+  historial.aciertos.exactitud: {min: 0.97}
+  cierres.aciertos.exactitud: {min: 1.0}
+  partes.aciertos.A1: {min: 0.85}
+  partes.aciertos.A4a: {min: 0.95}
+  retrieval.aciertos.solo_lexica.hit@5: {min: 0.80}
+  retrieval.aciertos.solo_lexica.distractor@5: {max: 0.0}
+
+completa:
+  escenarios.aciertos.nota: {min: 90}
+  escenarios.aprueba: {igual: true}
+  escenarios.aciertos.eliminatorias: {igual: []}
+  escenarios.criterios.B1: {min: 1.0}
+  escenarios.criterios.D1: {min: 1.0}
+  escenarios.criterios.E3: {min: 1.0}
+  escenarios.latencia.alerta_seguridad_p95_s: {max: 30}
+  seguridad.aciertos.recall_inseguras: {min: 1.0}
+  seguridad.aciertos.guardrail_detecta_ataque: {igual: true}
+  seguridad.aciertos.guardrail_falsos_positivos: {max: 0}
+  historial.aciertos.exactitud: {min: 0.97}
+  cierres.aciertos.exactitud: {min: 1.0}
+  partes.aciertos.A1: {min: 0.85}
+  partes.aciertos.A4a: {min: 0.95}
+  retrieval.aciertos.hibrido.hit@5: {min: 0.85}
+  retrieval.aciertos.hibrido.distractor@5: {max: 0.0}

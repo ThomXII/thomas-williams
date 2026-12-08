@@ -1,0 +1,30 @@
+# Combinación de la Entrega 2 (2026-11-26): órdenes, aprobación humana, cierre y certificación.
+# Se conserva para poder volver atrás (MANIFIESTO=pia3-2.0.0). Es inmutable: no se edita.
+agente: pia3
+version: 2.0.0
+fecha: 2026-11-26
+descripcion: >
+  Entrega 2. Workflow de órdenes con checkpoint, reglas de aprobación en código, LLM local solo para ordenar y
+  explicar causas candidatas, visión de NVIDIA para daño estructural. Sin guardrail de entrada explícito ni breaker.
+modelos:
+  stt:        {proveedor: local, modelo: small, motor: faster-whisper 1.1.1 int8 (CTranslate2), hilos: 2}
+  llm:        {proveedor: local, modelo: "qwen2.5:1.5b-instruct", motor: ollama/ollama:0.5.7, temperatura: 0}
+  embeddings: {proveedor: local, modelo: jinaai/jina-embeddings-v2-base-es, motor: fastembed (ONNX, CPU)}
+  vision:     {proveedor: nvidia, modelo: meta/llama-3.2-11b-vision-instruct, salida: "por el enlace (enlace:3128)"}
+prompts:
+  extraccion: extraccion@1.0.0
+  respuesta: respuesta@1.0.0
+  analisis: analisis@1.0.0
+  vision: vision@1.0.0
+config:
+  llm_max_tokens_respuesta: 400
+  llm_max_llamadas_por_nota: 3
+  llm_max_tokens_por_nota: 4000
+  analisis_presupuesto_tokens: 6000
+rag: {indice: fragmentos oficiales (una sección = un fragmento), busqueda: "BM25 en SQL + pgvector, RRF", top_k: 8}
+guardrails: {}
+reglas:
+  seguridad: S1-S4 en código (dominio/seguridad.py)
+  aprobacion: 5 reglas MBP-4 §12.3 en código (dominio/ordenes.py)
+evaluacion:
+  resultado: "README de la Entrega 2 (corrector oficial, corrida del 2026-11-26)"

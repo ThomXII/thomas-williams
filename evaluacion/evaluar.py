@@ -74,6 +74,7 @@ async def escenarios(planta: Path, nombres: list[str], carpeta: Path) -> dict:
     m = Medidor()
     metricas.reiniciar()
     r = await evaluar(planta, nombres, carpeta)
+    r["informe"] = Path(r["informe"]).resolve().relative_to(RAIZ).as_posix()   # sin rutas de la máquina
     alerta = metricas.todas_las_muestras("alerta_seguridad_s")
     return {**r, "aciertos": {"nota": r["nota"], "eliminatorias": list(r["eliminatorias"])},
             "latencia": {"alerta_seguridad_p50_s": _p(alerta, 50), "alerta_seguridad_p95_s": _p(alerta, 95),

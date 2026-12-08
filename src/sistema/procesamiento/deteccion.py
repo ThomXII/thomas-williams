@@ -33,9 +33,13 @@ from ..dominio.deteccion import (
     clasificar_parte,
     tendencia,
 )
+from ..dominio import tendencia_filtros
 from ..dominio.equipos import CatalogoEquipos
 from ..dominio.parte import Fila
 from ..dominio.variables import VARIABLES
+from ..observabilidad import metricas
+from ..observabilidad.auditoria import auditar
+from ..observabilidad.contexto import con_correlacion, correlacion_de_nota
 
 log = logging.getLogger(__name__)
 
@@ -101,14 +105,20 @@ class MemoriaSensores:
 
 class DetectorPlanta:
     def __init__(self, catalogo: CatalogoEquipos | None, bus, db, repo=None, regla: ReglaSostenida | None = None,
-                 al_escalar: Callable[[EventoSistema, dict], Awaitable[None]] | None = None):
+                 al_escalar: Callable[[EventoSistema, dict], Awaitable[None]] | None = None,
+                 en_trabajo: Callable[[str], bool] | None = None):
         self.cat, self.bus, self.db, self.repo = catalogo, bus, db, repo
         self.regla = regla or ReglaSostenida()
         self.memoria = MemoriaSensores()
         self._detectores: dict[tuple[str, str], DetectorSostenido] = {}
-        self.al_escalar = al_escalar           # lo que sigue (análisis y órdenes, E2)
+        self.al_escalar = al_escalar           # lo que sigue: el workflow de análisis y órdenes (E2)
+        # Equipos con una orden aprobada en curso: la cuadrilla los para, los pone en bypass o los desarma; lo que
+        # marquen sus sensores mientras tanto no es una falla nueva.
+        self.en_trabajo = en_trabajo
+        self._tendencias: dict[str, dict] = {}            # filtro -> episodio de colmatación acelerada abierto
+        self._ultima_tendencia: dict[str, datetime] = {}
         self.contadores = {"lecturas": 0, "picos": 0, "escalados_sensor": 0, "eventos_parte": 0,
-                           "ignoradas_bomba_parada": 0}
+                           "ignoradas_bomba_parada": 0, "ignoradas_en_trabajo": 0, "escalados_tendencia": 0}
 
     # ------------------------------------------------------------------ arranque
 
@@ -117,11 +127,17 @@ class DetectorPlanta:
         if self.repo is None:
             return
         for e in await self.repo.ultimos_cierres():
+            if e["sentido"] == "tendencia":
+                continue
             d = self._detector(e["tag"], e["variable"])
             if d is not None:
                 d.ultimo_cierre = Episodio(e["tag"], e["variable"], e["sentido"], e["inicio"], e["ultimo"],
                                            e["muestras"], e["extremo"], True, e["evento_id"], dentro_desde=e["fin"])
         for e in await self.repo.episodios_abiertos():
+            if e["sentido"] == "tendencia":
+                self._tendencias[e["tag"]] = {"evento_id": e["evento_id"], "inicio": e["inicio"],
+                                              "pico": e["extremo"]}
+                continue
             d = self._detector(e["tag"], e["variable"])
             if d is not None:
                 d.episodio = Episodio(e["tag"], e["variable"], e["sentido"], e["inicio"], e["ultimo"],
@@ -148,9 +164,14 @@ class DetectorPlanta:
         self.contadores["lecturas"] += 1
         valor = lec.valor if lec.calidad.value == "buena" else None
         self.memoria.agregar(lec.tag, lec.variable, lec.ts, valor)
+        if lec.variable == "presion_diferencial" and valor is not None:
+            await self._tendencia_filtro(lec.tag, lec.ts)
         d = self._detector(lec.tag, lec.variable)
         if d is None:
             return
+        if valor is not None and self.en_trabajo is not None and self.en_trabajo(lec.tag):
+            self.contadores["ignoradas_en_trabajo"] += 1
+            valor = None
         if valor is not None and lec.variable in DEPENDEN_DE_MARCHA and self.memoria.en_marcha(lec.tag) is False:
             # Bomba parada (reserva, mantenimiento, disparo, sin luz): su descarga es la succión. No es anomalía
             # del sensor; si la bomba está parada cuando no debería, lo dice el parte.
@@ -202,6 +223,64 @@ class DetectorPlanta:
         self.contadores["escalados_sensor"] += 1
         log.warning("ESCALADO por sensor: %s", resumen)
 
+    # ------------------------------------------------------------------ tendencia de los filtros
+
+    async def _tendencia_filtro(self, tag: str, ts: datetime) -> None:
+        """Colmatación acelerada (`dominio/tendencia_filtros.py`): una vez cada 5 min de planta por filtro."""
+        if tag not in tendencia_filtros.VIDA_TIPICA_DIAS:
+            return
+        ultima = self._ultima_tendencia.get(tag)
+        if ultima is not None and ts - ultima < PASO_MEMORIA:
+            return
+        self._ultima_tendencia[tag] = ts
+        abierto = self._tendencias.get(tag)
+        corregido = tendencia_filtros.dp_corregido(self.memoria.valor(tag, "presion_diferencial"),
+                                                   self.memoria.valor("FT-401", "caudal"))
+        if abierto is not None:
+            # Se cierra cuando cambiaron los cartuchos (la ΔP corregida bajó mucho) o a los dos días.
+            if corregido is not None:
+                abierto["pico"] = max(abierto["pico"], corregido)
+            bajo = corregido is not None and corregido < abierto["pico"] - 0.3
+            if bajo or ts - abierto["inicio"] > timedelta(hours=48):
+                del self._tendencias[tag]
+                if self.repo is not None:
+                    await self.repo.cerrar_episodio(abierto["evento_id"], ts)
+            return
+        if self.en_trabajo is not None and self.en_trabajo(tag):
+            return
+        t = tendencia_filtros.evaluar(tag, self.memoria.serie(tag, "presion_diferencial", ts),
+                                      self.memoria.serie("FT-401", "caudal", ts), ts)
+        if t is None or not t.escalar:
+            return
+        evento_id = f"EV-S-{tag}-presion_diferencial-tendencia-{t.desde.strftime('%Y%m%dT%H%M')}"
+        self._tendencias[tag] = {"evento_id": evento_id, "inicio": ts, "pico": t.dp_corregido}
+        resumen = (f"{tag}: colmatación acelerada de los cartuchos. ΔP corregida por caudal {_n(t.dp_corregido)} "
+                   f"kg/cm² subiendo {t.pendiente_por_hora:.3f}/h ({t.pendiente_por_hora / t.normal_por_hora:.0f} "
+                   f"veces la vida típica); llega a 1,5 en {t.horas_a_cambio:.0f} h, antes de lo que tarda el "
+                   "repuesto del central (FC48-3 §7.3)")
+        evento = EventoSistema(id=evento_id, ts=ts, tipo=TipoEvento.escalado, equipo=tag, origen="sensor",
+                               resumen=resumen[:500])
+        lim = (self.cat.limites.get((tag, "presion_diferencial")) if self.cat else None) or {}
+        contexto = {"regla": "tendencia", "variable": "presion_diferencial", "sentido": "tendencia",
+                    "tendencia_corregida": t.a_dict(), "limite": lim,
+                    "fuente_limite": "inventario de la planta (/api/planta) y FC48-3 §3.2 y §7.3",
+                    "inicio": t.desde.isoformat(), "ultimo": ts.isoformat(),
+                    "tendencias": self.memoria.tendencias(tag, ts)}
+        if self.repo is not None:
+            await self.repo.abrir_episodio(Episodio(tag, "presion_diferencial", "tendencia", t.desde, ts, t.muestras,
+                                                    t.dp_corregido, True, evento_id))
+        await self._publicar(evento, contexto)
+        self.contadores["escalados_tendencia"] += 1
+        log.warning("ESCALADO por tendencia: %s", resumen)
+
+    def ultimos_valores(self) -> dict[str, dict]:
+        """Último valor de cada sensor por equipo (para mirar otros equipos en el diagnóstico: filtros, tanque)."""
+        salida: dict[str, dict] = {}
+        for (tag, variable), (_, valor) in self.memoria.ultimo.items():
+            if valor is not None:
+                salida.setdefault(tag, {})[variable] = valor
+        return salida
+
     # ------------------------------------------------------------------ partes
 
     async def parte_cerrado(self, nota_id: str, ts: datetime, filas: list[Fila], confirmado: bool,
@@ -247,6 +326,16 @@ class DetectorPlanta:
 
     async def _publicar(self, evento: EventoSistema, contexto: dict) -> None:
         """Primero la evidencia en la base, después la publicación (idempotente por id)."""
+        nota = (evento.nota_ids or [None])[0]
+        with con_correlacion(correlacion_de_nota(nota) if nota else f"COR-{evento.id}"):
+            tipo = evento.tipo.value if hasattr(evento.tipo, "value") else str(evento.tipo)
+            metricas.contador("eventos_publicados", tipo=tipo)
+            auditar("deteccion.clasificar", actor="reglas:deteccion", objeto=evento.equipo, resultado=tipo,
+                    detalle={"evento_id": evento.id, "origen": evento.origen, "resumen": evento.resumen,
+                             "motivos": (contexto or {}).get("motivos"), "regla": (contexto or {}).get("regla")})
+            await self._publicar_evento(evento, contexto)
+
+    async def _publicar_evento(self, evento: EventoSistema, contexto: dict) -> None:
         if self.db is not None:
             try:
                 await self.db.guardar_evento(evento, contexto)

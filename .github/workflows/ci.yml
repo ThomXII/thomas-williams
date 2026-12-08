@@ -1,0 +1,94 @@
+# CI de la entrega final (5.4): pruebas + evaluación reducida como gate de regresión.
+# Un cambio de código, prompt, modelo (manifiesto) o umbral que baje una métrica debajo de evaluacion/umbrales.yaml
+# deja el PR en rojo. La evaluación completa (7 escenarios, libre 48 h, retrieval híbrido) se corre a mano o por
+# workflow_dispatch antes de promover una versión (ver docs/produccion.md).
+
+name: ci
+
+on:
+  push:
+    branches: [main, "entrega*"]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      completa:
+        description: "Correr la evaluación completa (7 escenarios, libre 48 h, retrieval híbrido)"
+        type: boolean
+        default: false
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # El repo oficial de la planta (simulador, escenarios, rúbrica, documentos), en el mismo commit que pyproject.toml.
+  PLANTA_REF: ab65b95e911731351dba395817a74a8cc60da2b2
+  PLANTA_REPO: ${{ github.workspace }}/academia2026-tp
+  PYTHONIOENCODING: utf-8
+
+jobs:
+  pruebas:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: pgvector/pgvector:pg16
+        env:
+          POSTGRES_PASSWORD: prueba
+          POSTGRES_DB: prueba
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres" --health-interval 5s --health-timeout 5s --health-retries 10
+    env:
+      PG_PRUEBA_URL: postgresql://postgres:prueba@localhost:5432/prueba
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: sistema
+      - uses: actions/checkout@v4
+        with:
+          repository: NovitSoftware/academia2026-tp
+          ref: ${{ env.PLANTA_REF }}
+          path: academia2026-tp
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: sistema/pyproject.toml
+      - name: Dependencias
+        run: |
+          python -m pip install --upgrade pip
+          pip install -e "sistema[dev]" ruff
+          # Lo que usan el simulador y el corrector oficiales en proceso (sin TTS ni Docker).
+          grep -v -E "^(piper-tts|docker)=" academia2026-tp/planta/sim/requirements.txt > /tmp/sim.txt
+          pip install -r /tmp/sim.txt
+      - name: Lint
+        working-directory: sistema
+        run: ruff check src tests evaluacion --select F,E9
+      - name: Pruebas unitarias
+        working-directory: sistema
+        run: python -m pytest -q --ignore=tests/integracion
+      - name: Pruebas de integración (PostgreSQL 16 + pgvector)
+        working-directory: sistema
+        run: python -m pytest -q tests/integracion
+      - name: Evaluación reducida (gate)
+        working-directory: sistema
+        run: >-
+          python evaluacion/evaluar.py --planta-repo "$PLANTA_REPO" --reducida
+          --db postgresql://postgres:prueba@localhost:5432/prueba --salida informes-ci
+      - name: Evaluación completa
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.completa }}
+        working-directory: sistema
+        run: |
+          pip install -e ".[rag]"
+          python evaluacion/evaluar.py --planta-repo "$PLANTA_REPO" --semantica \
+            --db postgresql://postgres:prueba@localhost:5432/prueba --salida informes-ci
+      - name: Informe
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: evaluacion
+          path: |
+            sistema/informes-ci/
+            sistema/evaluacion/resultados/
+          if-no-files-found: ignore

@@ -187,4 +187,9 @@ class RepoMemoria:
                                         AND NOT EXISTS (SELECT 1 FROM conversaciones c
                                                         WHERE c.id = i.conversacion_id AND c.retencion = 'evidencia')""",
                                    ok, ahora, p[clase])
+            if p.get("telemetria"):   # 009: trazas y métricas (la auditoría no se purga nunca)
+                await ejecutar("trazas", "DELETE FROM trazas WHERE inicio < %s - make_interval(days => %s)",
+                               ahora, p["telemetria"])
+                await ejecutar("metricas", "DELETE FROM metricas WHERE ts < %s - make_interval(days => %s)",
+                               ahora, p["telemetria"])
         return borrado

@@ -30,6 +30,7 @@ import psycopg
 from pydantic import BaseModel, Field, ValidationError
 from tenacity import AsyncRetrying, retry_if_exception, stop_after_attempt, wait_exponential
 
+from ..observabilidad import metricas
 from ..rag.modelos import Estricto  # una sola base estricta para todos los esquemas
 
 log = logging.getLogger(__name__)
@@ -198,6 +199,8 @@ class Ejecutor:
                         error = ErrorResultado(tipo="error_interno", mensaje=f"{type(e).__name__}: {e}")
         r = ResultadoHerramienta(herramienta=nombre, ok=error is None, datos=datos, error=error, intentos=intentos,
                                  duracion_ms=round((time.perf_counter() - t0) * 1000))
+        metricas.contador("herramienta_llamadas", tool=nombre, ok=r.ok)
+        metricas.observar("herramienta_duracion_s", r.duracion_ms / 1000, tool=nombre)
         await self._registrar(r, argumentos, origen, conversacion_id)
         return r
 

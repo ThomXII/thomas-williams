@@ -5,7 +5,9 @@
   reintento con el error. Lo que no valida no se usa.
 - Presupuesto por nota: tope de llamadas y de tokens. Cada llamada tiene timeout. Si el servicio no responde, se
   deja de intentar por un rato (el parte sigue por reglas).
-- Cada llamada queda registrada (tokens, tiempo, resultado) para las métricas.
+- Cada llamada queda registrada (tokens, tiempo, resultado, versión del prompt) para las métricas, con un span
+  `chat <modelo>` (atributos `gen_ai.*`) y un registro `llm.llamada` en la auditoría.
+- Costo: los modelos son locales (sin costo por token); se informan tokens y tiempo de CPU, que son lo que se paga.
 """
 
 from __future__ import annotations
@@ -20,6 +22,10 @@ from typing import TypeVar
 
 import httpx
 from pydantic import BaseModel, ValidationError
+
+from ..observabilidad import metricas
+from ..observabilidad.auditoria import auditar
+from ..observabilidad.trazas import span
 
 log = logging.getLogger(__name__)
 
@@ -51,6 +57,7 @@ class Llamada:
     tokens_salida: int = 0
     ms: int = 0
     error: str | None = None
+    prompt: str | None = None            # "analisis@1.0.0": la versión que fijó el manifiesto
 
 
 Registro = Callable[[str | None, Llamada], Awaitable[None]]
@@ -85,13 +92,26 @@ class ClienteLLM:
         if not self.disponible:
             return None
         mensajes = [{"role": "system", "content": sistema}, {"role": "user", "content": usuario}]
+        prompt_id = _prompt_id(proposito)
+        with span(f"chat {self.modelo}", **{"gen_ai.operation.name": "chat", "gen_ai.provider.name": "ollama",
+                                             "gen_ai.request.model": self.modelo, "gen_ai.request.temperature": 0,
+                                             "gen_ai.request.max_tokens": self.max_tokens,
+                                             "pia3.proposito": proposito, "pia3.prompt": prompt_id,
+                                             "pia3.nota_id": nota_id}) as s:
+            uso = {"gen_ai.usage.input_tokens": 0, "gen_ai.usage.output_tokens": 0}
+            resultado = await self._intentos(esquema, mensajes, presupuesto, proposito, nota_id, prompt_id, uso)
+            s.poner(**uso, **{"pia3.valido": resultado is not None})
+            return resultado
+
+    async def _intentos(self, esquema: type[T], mensajes: list[dict], presupuesto: Presupuesto, proposito: str,
+                        nota_id: str | None, prompt_id: str | None, uso_span: dict | None = None) -> T | None:
         for intento in (1, 2):
             if not presupuesto.disponible():
                 await self._anotar(nota_id, Llamada(proposito, self.modelo, False, intento, error="sin presupuesto"))
                 return None
             presupuesto.llamadas += 1
             t0 = time.monotonic()
-            llamada = Llamada(proposito, self.modelo, False, intento)
+            llamada = Llamada(proposito, self.modelo, False, intento, prompt=prompt_id)
             try:
                 r = await asyncio.wait_for(self._http.post("/chat/completions", json={
                     "model": self.modelo, "messages": mensajes, "temperature": 0, "max_tokens": self.max_tokens,
@@ -102,6 +122,9 @@ class ClienteLLM:
                 llamada.tokens_entrada = int(uso.get("prompt_tokens", 0))
                 llamada.tokens_salida = int(uso.get("completion_tokens", 0))
                 presupuesto.tokens += llamada.tokens_entrada + llamada.tokens_salida
+                if uso_span is not None:
+                    uso_span["gen_ai.usage.input_tokens"] += llamada.tokens_entrada
+                    uso_span["gen_ai.usage.output_tokens"] += llamada.tokens_salida
                 contenido = datos["choices"][0]["message"]["content"]
                 resultado = esquema.model_validate_json(contenido)
                 llamada.ok = True
@@ -118,11 +141,29 @@ class ClienteLLM:
                 return None
             finally:
                 llamada.ms = int((time.monotonic() - t0) * 1000)
+                _medir(llamada)
                 await self._anotar(nota_id, llamada)
         return None
 
     async def cerrar(self) -> None:
         await self._http.aclose()
+
+
+def _prompt_id(proposito: str) -> str | None:
+    try:
+        from ..versionado import cargar
+        return cargar().datos.get("prompts", {}).get(proposito)
+    except Exception:  # noqa: BLE001 — sin manifiesto la llamada sale igual
+        return None
+
+
+def _medir(llamada: Llamada) -> None:
+    metricas.contador("llm_llamadas", proposito=llamada.proposito, ok=llamada.ok)
+    metricas.contador("llm_tokens", llamada.tokens_entrada, proposito=llamada.proposito, sentido="entrada")
+    metricas.contador("llm_tokens", llamada.tokens_salida, proposito=llamada.proposito, sentido="salida")
+    metricas.observar("llm_duracion_s", llamada.ms / 1000, proposito=llamada.proposito)
+    auditar("llm.llamada", actor=f"llm:{llamada.modelo}", objeto=llamada.proposito,
+            resultado="valido" if llamada.ok else "descartado", detalle=asdict(llamada))
 
 
 def a_dict(llamada: Llamada) -> dict:

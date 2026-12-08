@@ -1,7 +1,7 @@
 [project]
 name = "sistema-pia3"
-version = "0.1.0"
-description = "Sistema de planta para la PIA-3: parte por voz, detección en planta, alerta de seguridad, tools, MCP, RAG y memoria (Academia Novit 2026)"
+version = "3.0.0"
+description = "Sistema de planta para la PIA-3: parte por voz, detección, alerta de seguridad, tools, MCP, RAG, memoria, órdenes de trabajo con aprobación humana, cierre y certificación (Academia Novit 2026)"
 requires-python = ">=3.11"
 dependencies = [
     # Contrato oficial instalado con pip, fijado al commit inspeccionado (no se copian los modelos).
@@ -22,7 +22,9 @@ stt = ["faster-whisper==1.1.1", "huggingface-hub>=0.23,<1", "requests>=2.31"]
 # RAG: embeddings locales (ONNX, CPU). MCP: servidor de datos (streamable HTTP y stdio).
 rag = ["fastembed>=0.5,<1"]
 mcp = ["mcp>=1.9,<2", "uvicorn>=0.30"]
-dev = ["pytest>=8", "pytest-asyncio>=0.23", "pyyaml>=6", "mcp>=1.9,<2"]
+# Central de mantenimiento (oficina): web, API y CLI del planificador, supervisor e inspector.
+central = ["starlette>=0.37", "uvicorn>=0.30", "python-multipart>=0.0.9"]
+dev = ["pytest>=8", "pytest-asyncio>=0.23", "pyyaml>=6", "mcp>=1.9,<2", "starlette>=0.37", "python-multipart>=0.0.9"]
 
 [build-system]
 requires = ["setuptools>=68"]
@@ -32,7 +34,7 @@ build-backend = "setuptools.build_meta"
 where = ["src"]
 
 [tool.setuptools.package-data]
-sistema = ["persistencia/migraciones/*.sql"]
+sistema = ["persistencia/migraciones/*.sql", "prompts/*.md", "manifiestos/*.yaml", "manifiestos/*.txt"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

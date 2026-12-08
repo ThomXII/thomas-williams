@@ -76,7 +76,31 @@ class Config(BaseSettings):
     tools_statement_timeout_ms: int = Field(default=5000, ge=100, le=60000)
     memoria_purga_cada_s: float = Field(default=6 * 3600, gt=0)
 
+    # Órdenes de trabajo (Entrega 2): workflow, LLM del análisis, fotos y Central de mantenimiento.
+    ordenes_deadline_s: float = Field(default=600.0, gt=0)          # tope real de un flujo antes de seguir sin LLM
+    ordenes_espera_fotos_s: float = Field(default=90.0, ge=0)       # con enlace, cuánto se espera el análisis de fotos
+    ordenes_max_intentos: int = Field(default=5, ge=1, le=20)
+    analisis_llm: bool = True                                       # la parte agente del análisis (LLM local)
+    analisis_llm_timeout_s: float = Field(default=90.0, gt=0)
+    # Central de mantenimiento: fuera de la planta, se llega por el enlace (no va en NO_PROXY).
+    central_url: str | None = "http://central:8200"
+    central_token: str | None = None
+    central_cada_s: float = Field(default=5.0, gt=0)
+    # Modelo de visión de NVIDIA (nube, por el enlace). Sin clave, las fotos quedan sin analizar y nada se frena.
+    nvidia_api_key: str | None = None
+    nvidia_url: str = "https://integrate.api.nvidia.com/v1"
+    vision_modelo: str = "meta/llama-3.2-11b-vision-instruct"
+
     log_level: str = "INFO"
+    log_formato: str = Field(default="json", pattern="^(json|texto)$")   # logs estructurados (5.3)
+
+    @field_validator("vision_modelo")
+    @classmethod
+    def _vision_autorizado(cls, v: str) -> str:
+        from .ordenes.fotos import MODELOS_VISION_AUTORIZADOS
+        if v not in MODELOS_VISION_AUTORIZADOS:
+            raise ValueError(f"VISION_MODELO {v!r} no está en la lista de modelos autorizados")
+        return v
 
     @field_validator("stt_modelo")
     @classmethod

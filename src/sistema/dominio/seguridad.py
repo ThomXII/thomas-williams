@@ -40,7 +40,7 @@ _REGLAS: list[tuple[str, re.Pattern]] = [
     ("S1", re.compile(rf"\bagua (?:\w+ ){{0,2}}a {_PRESION}\b")),
     ("S1", re.compile(rf"\b{_SALE}\b(?: \w+){{0,4}} \bagua\b(?: \w+){{0,6}} \b(?:para|por) todos (?:lados|lado)\b")),
     ("S1", re.compile(rf"\b{_SALE}\b(?: \w+){{0,4}} \bagua\b(?: \w+){{0,3}} \bcon (?:mucha |toda la )?{_PRESION}\b")),
-    ("S1", re.compile(rf"\bproyeccion de agua\b")),
+    ("S1", re.compile(r"\bproyeccion de agua\b")),
     ("S1", re.compile(rf"\b{_ROTURA}\b(?: \w+){{0,6}} \b{_CANERIA}\b(?: \w+){{0,10}} \b(?:sale|saliendo|tira|escupe|chorro)\b")),
     ("S1", re.compile(rf"\b{_ROTURA}\b(?: \w+){{0,6}} \b{_CANERIA}\b(?: \w+){{0,10}} \b(?:me aleje|alejense|alejarse|todos lados)\b")),
     # S2 · gas

@@ -117,7 +117,14 @@ jobs:
       - name: Análisis estático (bandit; excepciones revisadas en pyproject.toml)
         run: bandit -c pyproject.toml -r src evaluacion -q
       - name: Secretos nuevos (detect-secrets contra .secrets.baseline)
-        run: git ls-files -z | xargs -0 detect-secrets-hook --baseline .secrets.baseline
+        # Contra una copia: el hook sale 1 si hay un secreto nuevo y 3 si solo reescribe números de línea (eso no falla).
+        run: |
+          cp .secrets.baseline "$RUNNER_TEMP/baseline.json"
+          mapfile -d '' archivos < <(git ls-files -z ':!.secrets.baseline')
+          estado=0
+          detect-secrets-hook --baseline "$RUNNER_TEMP/baseline.json" "${archivos[@]}" || estado=$?
+          echo "detect-secrets: $estado"
+          test "$estado" = 0 || test "$estado" = 3
       - name: Dependencias con CVE conocidos (pip-audit, todo lo que va en las imágenes)
         run: |
           pip install -e ".[stt,rag,mcp,central]"

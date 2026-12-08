@@ -100,7 +100,7 @@ Cómo correr lo mismo a mano:
 pip install bandit pip-audit detect-secrets
 bandit -c pyproject.toml -r src evaluacion -q
 pip-audit --skip-editable
-git ls-files -z | xargs -0 detect-secrets-hook --baseline .secrets.baseline
+git ls-files -z | xargs -0 detect-secrets-hook --baseline .secrets.baseline   # 1 = secreto nuevo; 3 = solo líneas
 ```
 
 ### Red de la Central

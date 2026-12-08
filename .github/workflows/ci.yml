@@ -2,8 +2,14 @@
 # Un cambio de código, prompt, modelo (manifiesto) o umbral que baje una métrica debajo de evaluacion/umbrales.yaml
 # deja el PR en rojo. La evaluación completa (7 escenarios, libre 48 h, retrieval híbrido) se corre a mano o por
 # workflow_dispatch antes de promover una versión (ver docs/produccion.md).
+# Seguridad (docs/seguridad.md): análisis estático (bandit), dependencias con CVE conocidos (pip-audit), secretos
+# nuevos (detect-secrets contra .secrets.baseline) e imágenes propias construidas y probadas sin root.
 
 name: ci
+
+# El token del workflow solo lee el repo: ningún paso publica nada.
+permissions:
+  contents: read
 
 on:
   push:
@@ -64,7 +70,7 @@ jobs:
           pip install -r /tmp/sim.txt
       - name: Lint
         working-directory: sistema
-        run: ruff check src tests evaluacion --select F,E9
+        run: ruff check src tests evaluacion        # reglas en pyproject.toml ([tool.ruff.lint])
       - name: Pruebas unitarias
         working-directory: sistema
         run: python -m pytest -q --ignore=tests/integracion
@@ -92,3 +98,56 @@ jobs:
             sistema/informes-ci/
             sistema/evaluacion/resultados/
           if-no-files-found: ignore
+
+  seguridad:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: pyproject.toml
+      - name: Herramientas
+        run: |
+          # setuptools y wheel al día: los que trae la imagen del runner pueden tener CVE y pip-audit los vería.
+          python -m pip install --upgrade pip setuptools wheel
+          pip install bandit pip-audit detect-secrets
+      - name: Análisis estático (bandit; excepciones revisadas en pyproject.toml)
+        run: bandit -c pyproject.toml -r src evaluacion -q
+      - name: Secretos nuevos (detect-secrets contra .secrets.baseline)
+        run: git ls-files -z | xargs -0 detect-secrets-hook --baseline .secrets.baseline
+      - name: Dependencias con CVE conocidos (pip-audit, todo lo que va en las imágenes)
+        run: |
+          pip install -e ".[stt,rag,mcp,central]"
+          pip-audit --skip-editable --progress-spinner off
+
+  imagenes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Construir las imágenes propias
+        run: |
+          docker build -f docker/central.Dockerfile -t pia3-central:ci .
+          docker build -f docker/mcp.Dockerfile -t pia3-mcp:ci .
+          docker build -f docker/agente.Dockerfile -t pia3-agente:ci .
+      - name: Corren sin root y leen los modelos horneados sin red
+        run: |
+          for i in central mcp agente; do
+            uid=$(docker run --rm pia3-$i:ci id -u); echo "$i uid=$uid"; test "$uid" != "0"
+          done
+          docker run --rm --network none pia3-agente:ci python -c "import os; from faster_whisper import WhisperModel; WhisperModel(os.environ['STT_MODELO'], device='cpu', compute_type='int8', download_root=os.environ['STT_DIR'])"
+          docker run --rm --network none pia3-mcp:ci python -c "import os; from fastembed import TextEmbedding; TextEmbedding(os.environ['RAG_MODELO'], cache_dir=os.environ['RAG_CACHE_DIR'])"
+      - name: La Central arranca sin root, escribe su volumen y responde con las cabeceras de seguridad
+        run: |
+          docker run -d --name central -p 8200:8200 -v central-ci:/datos --security-opt no-new-privileges:true pia3-central:ci
+          for i in $(seq 1 30); do curl -fs localhost:8200/salud && break; sleep 1; done
+          curl -fs localhost:8200/salud
+          curl -sI localhost:8200/ | grep -i "content-security-policy: default-src 'none'"
+          test "$(curl -s -o /dev/null -w '%{http_code}' -X POST -d quien=x localhost:8200/ordenes/OT-1/aprobar)" = 403
+          docker exec central test -f /datos/central.sqlite3
+      - name: Logs de la Central
+        if: always()
+        run: docker logs central || true

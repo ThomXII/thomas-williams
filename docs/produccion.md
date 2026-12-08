@@ -80,7 +80,11 @@ con una decisión nueva, que también queda auditada).
 - [ ] Manifiesto nuevo con su hash; el anterior sigue en `manifiestos/` (rollback).
 - [ ] Imágenes de la versión anterior construidas y guardadas con su tag: `git checkout v2.0.0 && VERSION=2.0.0 docker compose build`
   (una sola vez; después el rollback no necesita build ni internet).
-- [ ] `.env` de la planta sin credenciales en el repo; `CENTRAL_TOKEN` puesto.
+- [ ] `.env` de la planta sin credenciales en el repo; `CENTRAL_TOKEN` puesto (largo) y, fuera de la red de la clase,
+  `CENTRAL_BIND=127.0.0.1` (docs/seguridad.md).
+- [ ] Jobs `seguridad` e `imagenes` del CI en verde (bandit, pip-audit, secretos, imágenes sin root).
+- [ ] Si la Central ya tenía datos de una versión que corría como root, pasar el volumen al usuario `app` una vez:
+  `docker compose run --rm --user root central chown -R 10001:10001 /datos`.
 - [ ] `slo` programado (cron) con aviso si sale con código 1.
 - [ ] Planificador, supervisor e inspector avisados del canary y de cómo rechazar una orden.
 - [ ] Copia de la base antes de migrar (`pg_dump`), aunque las migraciones sean aditivas.

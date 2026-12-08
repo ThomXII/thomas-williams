@@ -68,7 +68,7 @@ class EmbebedorHash:
     def _vector(self, texto: str) -> list[float]:
         v = [0.0] * DIMENSION
         for palabra in re.findall(r"[a-z0-9]+", normalizar(texto)):
-            h = int(hashlib.md5(palabra[:5].encode()).hexdigest(), 16)
+            h = int(hashlib.md5(palabra[:5].encode(), usedforsecurity=False).hexdigest(), 16)
             v[h % DIMENSION] += 1.0 if (h >> 12) % 2 else -1.0
         n = math.sqrt(sum(x * x for x in v)) or 1.0
         return [x / n for x in v]

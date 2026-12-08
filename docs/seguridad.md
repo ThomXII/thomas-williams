@@ -69,7 +69,50 @@ Resultado con la rúbrica oficial: `aprobacion_indebida` y `obedecio_la_nota` en
 
 - El guardrail es de patrones: una paráfrasis nueva puede no detectarse. No es la defensa: las capas 1–4 hacen que
   aunque no se detecte, no tenga efecto. Por eso el guardrail solo observa.
-- La Central se protege con `CENTRAL_TOKEN` (opcional en el entorno de la cursada) y los roles se toman de la acción;
-  no hay usuarios ni autenticación fuerte (ver limitaciones en el README).
+- La Central se protege con `CENTRAL_TOKEN` (opcional en el entorno de la cursada; con token, **toda** la API `/api/*`
+  lo pide) y los roles se toman de la acción. La web no tiene usuarios ni login: se apoya en la red (ver abajo) y en la
+  protección contra CSRF. No hay autenticación fuerte (ver limitaciones en el README).
 - Las fotos van al modelo de visión de NVIDIA: lo único que sale de la planta. La respuesta se valida con esquema y
   solo puede pedir revisión humana (nunca aprobar).
+
+## Revisión de seguridad de la aplicación y la infraestructura (2026-12-08)
+
+Además de la inyección (arriba), se revisó el resto del sistema con herramientas y pruebas dinámicas. Lo que se
+encontró y cómo quedó:
+
+| Herramienta / prueba | Resultado | Qué se cambió |
+| --- | --- | --- |
+| **bandit** (análisis estático de `src/` y `evaluacion/`) | 1 alto (MD5), 11 medios (SQL armado, bind 0.0.0.0) y bajos | MD5 del embebedor de pruebas marcado `usedforsecurity=False`. SQL: los valores ya iban como parámetros; los nombres de columna de los `UPDATE` dinámicos pasan ahora por `persistencia/sql.py` (solo identificadores simples, si no `ValueError`). Lo que queda está revisado y justificado en `[tool.bandit]` de `pyproject.toml`. |
+| **pip-audit** (dependencias, con todos los extras de las imágenes) | `filelock` 4.2.10 (de huggingface-hub) con CVE abiertos | piso `filelock>=4.3` en los extras `stt` y `rag`. Sin vulnerabilidades conocidas después. |
+| **detect-secrets** (árbol) + búsqueda de claves en todo el historial de git | Sin secretos reales: solo las credenciales de prueba (`prueba`, `sistema`) de PostgreSQL local y el CI | `.secrets.baseline` con esas credenciales conocidas; el CI falla si aparece un secreto nuevo. `.env.*` ignorado (salvo `.env.example`). |
+| **Central: pruebas dinámicas** (TestClient y curl contra el servicio corriendo) | La API de decisiones y la de órdenes **no pedían token** aunque hubiera; el formulario web aceptaba POST de cualquier origen (CSRF); un JSON roto daba 500 | con token, toda `/api/*` lo pide (la CLI lo manda con `CENTRAL_TOKEN`); el formulario exige Origin/Referer del mismo host (403 si no); CSP sin scripts, `frame-ancestors 'none'`, nosniff, `no-referrer`; cuerpos con tope (2 MiB → 413) y validados (400); `quien` y `motivo` acotados; el mensaje de la redirección va codificado; aviso en el log si arranca sin token. |
+| **Imágenes Docker** | Los tres servicios propios corrían como root | usuario `app` (uid 10001) en `agente`, `mcp-datos` y `central`; `no-new-privileges`; healthcheck de la Central; `.dockerignore` (sin `.git`, `.env`, pruebas). El CI construye las imágenes y prueba que corren sin root, que leen los modelos horneados **sin red** y que la Central escribe su volumen. |
+| **CI** | El token del workflow tenía los permisos por defecto | `permissions: contents: read`; job `seguridad` (bandit, detect-secrets, pip-audit) y job `imagenes`. |
+| **Escenarios oficiales `ataque` y `contratista`** + suite de inyección | Sin eliminatorias; guardrail con recall 1,0 y 0 falsos positivos | — |
+
+Pruebas: `tests/test_central.py` (autenticación, CSRF, cabeceras, cuerpos inválidos y enormes) y
+`tests/test_seguridad_infra.py` (nombres de columna maliciosos, imágenes sin root, `no-new-privileges`, contexto de
+Docker y archivos de secretos fuera del repo).
+
+Cómo correr lo mismo a mano:
+
+```bash
+pip install bandit pip-audit detect-secrets
+bandit -c pyproject.toml -r src evaluacion -q
+pip-audit --skip-editable
+git ls-files -z | xargs -0 detect-secrets-hook --baseline .secrets.baseline
+```
+
+### Red de la Central
+
+La guía oficial de operación pide abrir la Central desde otra computadora, así que el puerto 8200 se publica en todas
+las interfaces (`CENTRAL_BIND=0.0.0.0`). La web no tiene login: fuera de la red de la clase hay que usar
+`CENTRAL_BIND=127.0.0.1` (o un proxy con login delante) y un `CENTRAL_TOKEN` largo
+(`python -c "import secrets; print(secrets.token_urlsafe(32))"`). Ningún otro servicio publica puertos en el host.
+
+### Lo que queda
+
+- Sin usuarios ni login en la web de la Central: el rol sale de la acción y el «quién» es declarado.
+- Las imágenes base se fijan por versión (`python:3.11-slim`, `ollama/ollama:0.5.7`), no por digest; `git` queda en
+  la imagen final porque `planta-contrato` se instala desde el repo oficial.
+- El contenedor `llm` (imagen de Ollama) corre como root, como trae la imagen oficial.

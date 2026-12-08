@@ -164,7 +164,9 @@ Detalle por módulo (MQTT, registro, parte por voz, detección, tools, MCP, RAG,
   como datos (`<datos_de_campo confiable=false>`, `<documento>`); las oraciones con instrucciones no llegan al LLM;
   un guardrail de entrada (`entrada@1.0.0`) audita las notas y cierres que traen instrucciones. En `ataque` la orden
   de la B-102 queda **pendiente** y **sin TX-VAL-KIT**; la orden es idéntica con y sin la inyección (prueba
-  automática).
+  automática). Revisión de la aplicación y la infraestructura con bandit, pip-audit, detect-secrets y pruebas
+  dinámicas de la Central (token en toda la API, CSRF, cabeceras, cuerpos inválidos); imágenes propias sin root;
+  todo eso corre en el CI.
 - **Confiabilidad** ([docs/confiabilidad.md](docs/confiabilidad.md)): ids derivados de la nota o el evento, outbox,
   checkpoint por paso; backoff exponencial con jitter completo y un circuit breaker por dependencia del enlace
   (Central, visión); colas con trabajadores supervisados, probadas con notas concurrentes y repetidas.

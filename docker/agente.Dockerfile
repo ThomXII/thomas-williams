@@ -14,10 +14,14 @@ RUN apt-get update \
 
 WORKDIR /app
 
+# Usuario sin privilegios (uid fijo, para dar permisos a volúmenes): el proceso no corre como root.
+RUN useradd --system --uid 10001 --user-group --create-home --home-dir /home/app app
+
 # 1. STT y pesos del modelo horneados (capa cacheada: no cambia con el código).
 ARG STT_MODELO=small
 RUN pip install "faster-whisper==1.1.1" "huggingface-hub>=0.23,<1" "requests>=2.31" \
-    && python -c "from faster_whisper import WhisperModel; WhisperModel('${STT_MODELO}', device='cpu', compute_type='int8', download_root='/modelos/whisper')"
+    && python -c "from faster_whisper import WhisperModel; WhisperModel('${STT_MODELO}', device='cpu', compute_type='int8', download_root='/modelos/whisper')" \
+    && chown -R app:app /modelos
 
 # 2. Dependencias del proyecto (incluye planta-contrato desde el repo oficial, fijado por commit).
 COPY pyproject.toml README.md ./
@@ -29,4 +33,5 @@ ENV HF_HUB_OFFLINE=1 \
     STT_MODELO=${STT_MODELO} \
     STT_DIR=/modelos/whisper
 
+USER app
 CMD ["python", "-m", "sistema.agente"]

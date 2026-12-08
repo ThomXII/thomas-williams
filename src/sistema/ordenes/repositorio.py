@@ -18,6 +18,7 @@ from typing import Protocol
 from psycopg.types.json import Jsonb as _Jsonb
 
 from ..dominio.ordenes import ABIERTAS, transicion_valida
+from ..persistencia.sql import asignaciones
 from .modelo import Orden
 
 RESERVAN = ("PendienteAprobacion", "Aprobada")               # reservan stock del yacimiento
@@ -123,7 +124,7 @@ class RepoOrdenes:
         anterior = o.version
         nueva = copy.copy(o)
         nueva.version = anterior + 1
-        sets = ", ".join(f"{k} = %({k})s" for k in _COLUMNAS if k not in ("id", "correlacion_id"))
+        sets = asignaciones(k for k in _COLUMNAS if k not in ("id", "correlacion_id"))
         p = _params(nueva) | {"version_anterior": anterior}
         async with self.pool.connection() as c, c.transaction():
             cur = await c.execute(f"UPDATE ordenes SET {sets}, actualizada_en = now() "
@@ -176,7 +177,7 @@ class RepoOrdenes:
     async def flujo_guardar(self, flujo_id: str, **campos) -> None:
         if "datos" in campos:
             campos["datos"] = Jsonb(campos["datos"])
-        sets = ", ".join(f"{k} = %({k})s" for k in campos)
+        sets = asignaciones(campos)
         async with self.pool.connection() as c:
             await c.execute(f"UPDATE flujos SET {sets}, actualizado_en = now() WHERE id = %(id)s",
                             campos | {"id": flujo_id})
@@ -244,7 +245,7 @@ class RepoOrdenes:
         for k in ("parte", "diferencias"):
             if k in campos:
                 campos[k] = Jsonb(campos[k])
-        sets = ", ".join(f"{k} = %({k})s" for k in campos)
+        sets = asignaciones(campos)
         async with self.pool.connection() as c:
             await c.execute(f"UPDATE cierres SET {sets}, actualizado_en = now() WHERE id = %(id)s",
                             campos | {"id": cierre_id})
@@ -265,7 +266,7 @@ class RepoOrdenes:
     async def foto_guardar(self, url: str, **campos) -> None:
         if "respuesta" in campos:
             campos["respuesta"] = Jsonb(campos["respuesta"])
-        sets = ", ".join(f"{k} = %({k})s" for k in campos)
+        sets = asignaciones(campos)
         async with self.pool.connection() as c:
             await c.execute(f"UPDATE fotos_analisis SET {sets} WHERE url = %(url)s", campos | {"url": url})
 

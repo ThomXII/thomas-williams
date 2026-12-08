@@ -1,5 +1,7 @@
 """Central de mantenimiento (API, web y CLI) y la sincronización con la planta por el enlace."""
 
+from urllib.parse import parse_qs, urlsplit
+
 import httpx
 import pytest
 from ordenes_dobles import SIN_RESERVA, BusFalso
@@ -48,7 +50,8 @@ def test_web_y_api():
     pagina = c.get("/").text
     assert "Pendientes de aprobación (1)" in pagina and "Certificar y emitir habilita" in pagina
     assert "<script>" not in pagina                                     # el texto de la planta se escapa
-    r = c.post("/ordenes/OT-SIS-0001/aprobar", data={"quien": "JP", "motivo": ""}, follow_redirects=False)
+    r = c.post("/ordenes/OT-SIS-0001/aprobar", data={"quien": "JP", "motivo": ""}, follow_redirects=False,
+               headers={"Origin": "http://testserver"})
     assert r.status_code == 303
     assert "esperando a la planta" in c.get("/").text
     r = c.post("/api/ordenes/OT-SIS-0002/observar", json={"quien": "insp", "motivo": ""})
@@ -111,3 +114,100 @@ def test_cli(monkeypatch, capsys):
     assert "OT-SIS-0001" in capsys.readouterr().out
     assert cli.main(["aprobar", "OT-SIS-0001", "--quien", "jp"]) == 0
     assert cli.main(["rechazar", "OT-SIS-0001"]) == 1
+
+
+# ---------------------------------------------------------------------------------------------- seguridad
+
+
+def test_con_token_toda_la_api_pide_autenticacion():
+    a = AlmacenCentral()
+    a.recibir([orden()])
+    c = TestClient(crear_app(a, token="secreto"))
+    bien = {"Authorization": "Bearer secreto"}
+    for metodo, ruta in [("get", "/api/ordenes"), ("get", "/api/ordenes/OT-SIS-0001"),
+                         ("post", "/api/ordenes/OT-SIS-0001/aprobar"), ("get", "/api/sync/decisiones")]:
+        assert getattr(c, metodo)(ruta).status_code == 401, ruta
+        assert getattr(c, metodo)(ruta, headers={"Authorization": "Bearer otro"}).status_code == 401, ruta
+    assert c.get("/api/ordenes", headers=bien).status_code == 200
+    assert c.post("/api/ordenes/OT-SIS-0001/aprobar", json={"quien": "jp"}, headers=bien).status_code == 200
+    assert c.get("/salud").status_code == 200                       # el healthcheck no pide token
+
+
+@pytest.mark.parametrize("cabeceras", [{}, {"Origin": "http://atacante.example"},
+                                       {"Referer": "http://atacante.example/pagina"}])
+def test_formulario_de_otro_origen_se_rechaza(cabeceras):
+    a = AlmacenCentral()
+    a.recibir([orden()])
+    c = TestClient(crear_app(a))
+    r = c.post("/ordenes/OT-SIS-0001/aprobar", data={"quien": "x"}, headers=cabeceras, follow_redirects=False)
+    assert r.status_code == 403
+    assert a.decisiones() == []                                     # no se mandó nada a la planta
+
+
+def test_formulario_del_mismo_origen_por_referer():
+    a = AlmacenCentral()
+    a.recibir([orden()])
+    c = TestClient(crear_app(a))
+    r = c.post("/ordenes/OT-SIS-0001/aprobar", data={"quien": "x"}, follow_redirects=False,
+               headers={"Referer": "http://testserver/"})
+    assert r.status_code == 303 and r.headers["location"].startswith("/?mensaje=")
+
+
+def test_cabeceras_de_seguridad():
+    c = TestClient(crear_app(AlmacenCentral()))
+    for ruta in ("/", "/api/ordenes", "/salud"):
+        h = c.get(ruta).headers
+        assert "script-src" not in h["content-security-policy"] and "default-src 'none'" in h["content-security-policy"]
+        assert "frame-ancestors 'none'" in h["content-security-policy"]
+        assert h["x-content-type-options"] == "nosniff" and h["x-frame-options"] == "DENY"
+
+
+@pytest.mark.parametrize("cuerpo,estado", [(b"{roto", 400), (b"[1, 2]", 400), (b'"texto"', 400),
+                                           (b'{"items": "no"}', 400), (b'{"items": [{"tipo": "orden"}]}', 400),
+                                           (b'{"items": [{"tipo": "decision"}]}', 400)])
+def test_cuerpos_invalidos_son_4xx_no_500(cuerpo, estado):
+    c = TestClient(crear_app(AlmacenCentral()), raise_server_exceptions=False)
+    assert c.post("/api/sync", content=cuerpo, headers={"content-type": "application/json"}).status_code == estado
+
+
+def test_cuerpo_demasiado_grande():
+    c = TestClient(crear_app(AlmacenCentral()), raise_server_exceptions=False)
+    grande = b'{"items": [], "relleno": "' + b"x" * (3 * 2**20) + b'"}'
+    assert c.post("/api/sync", content=grande, headers={"content-type": "application/json"}).status_code == 413
+
+
+def test_quien_y_motivo_se_acotan_y_se_escapan():
+    a = AlmacenCentral()
+    a.recibir([orden()])
+    c = TestClient(crear_app(a))
+    r = c.post("/api/ordenes/OT-SIS-0001/rechazar", json={"quien": ["no", "texto"], "motivo": "<b>" + "m" * 5000})
+    d = r.json()["decision"]
+    assert r.status_code == 200 and d["quien"] == "planificador" and len(d["motivo"]) == 1000
+    assert "<b>mmm" not in c.get("/").text
+
+
+def test_mensaje_de_la_redireccion_va_codificado():
+    a = AlmacenCentral()
+    a.recibir([orden()])
+    c = TestClient(crear_app(a))
+    r = c.post("/ordenes/OT-SIS-0001/observar", data={"quien": "x"}, follow_redirects=False,
+               headers={"Origin": "http://testserver"})
+    ubicacion = r.headers["location"]
+    assert " " not in ubicacion and ubicacion.startswith("/?mensaje=")
+    assert parse_qs(urlsplit(ubicacion).query)["mensaje"] == ["error: observar requiere un motivo"]
+
+
+def test_cli_manda_el_token(monkeypatch, capsys):
+    a = AlmacenCentral()
+    a.recibir([orden()])
+    clientes = {}
+
+    def cliente(**k):
+        clientes["k"] = k
+        return TestClient(crear_app(a, token="t"), base_url="http://localhost:8200", headers=dict(k.get("headers") or {}))
+
+    monkeypatch.setattr(cli.httpx, "Client", cliente)
+    assert cli.main(["--token", "t", "listar"]) == 0
+    assert clientes["k"]["headers"] == {"Authorization": "Bearer t"}
+    assert cli.main(["listar"]) == 1                                # sin token: 401, sin traza
+    assert "error 401" in capsys.readouterr().out

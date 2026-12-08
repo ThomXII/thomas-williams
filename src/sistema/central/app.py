@@ -10,6 +10,13 @@
   entrega las decisiones enviadas. Si el enlace está caído la decisión queda «enviada» hasta que la planta la aplica.
 
 El contrato de la planta no trae canal para estas decisiones: este es el canal. La Central no decide nada sola.
+
+Seguridad (docs/seguridad.md):
+- Con `CENTRAL_TOKEN`, toda la API (`/api/*`: la sincronización del agente y la de la CLI) pide
+  `Authorization: Bearer <token>`. La web no tiene login: se publica solo en 127.0.0.1 del host de la oficina
+  (docker-compose.yml) y sus formularios solo se aceptan desde la misma página (Origin/Referer, contra CSRF).
+- Toda respuesta lleva cabeceras de seguridad (CSP sin scripts, sin iframes, nosniff, sin referrer).
+- Cuerpos acotados y validados: un JSON roto o enorme es 400/413, nunca un 500; `quien` y `motivo` tienen tope.
 """
 
 from __future__ import annotations
@@ -18,36 +25,125 @@ import hmac
 import html
 import json
 from datetime import datetime, timezone
+from urllib.parse import urlencode, urlsplit
 
 from starlette.applications import Starlette
+from starlette.middleware import Middleware
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from starlette.routing import Route
+from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from .almacen import ACCIONES, AlmacenCentral
 
 e = html.escape
+
+MAX_CUERPO = 2 * 2**20          # la sincronización manda lotes de órdenes con su análisis: 2 MiB sobra
+MAX_QUIEN, MAX_MOTIVO = 120, 1000
+
+CABECERAS = {
+    # La página no usa scripts ni recursos externos: solo su CSS en línea y formularios a sí misma.
+    "content-security-policy": ("default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; "
+                                "frame-ancestors 'none'; base-uri 'none'"),
+    "x-content-type-options": "nosniff",
+    "x-frame-options": "DENY",
+    "referrer-policy": "no-referrer",
+    "cache-control": "no-store",
+}
+
+
+class _Cabeceras:
+    """Agrega las cabeceras de seguridad a toda respuesta HTTP."""
+
+    def __init__(self, app: ASGIApp) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+
+        async def enviar(m: Message) -> None:
+            if m["type"] == "http.response.start":
+                existentes = {k.lower() for k, _ in m.get("headers", [])}
+                m["headers"] = [*m.get("headers", []),
+                                *((k.encode(), v.encode()) for k, v in CABECERAS.items() if k.encode() not in existentes)]
+            await send(m)
+
+        await self.app(scope, receive, enviar)
+
+
+class CuerpoInvalido(Exception):
+    def __init__(self, estado: int, mensaje: str) -> None:
+        super().__init__(mensaje)
+        self.estado, self.mensaje = estado, mensaje
+
+
+async def _json(request: Request) -> dict:
+    """El cuerpo JSON como objeto, con tope de tamaño. Vacío = {}."""
+    largo = request.headers.get("content-length")
+    if largo and largo.isdigit() and int(largo) > MAX_CUERPO:
+        raise CuerpoInvalido(413, "cuerpo demasiado grande")
+    crudo = b""
+    async for parte in request.stream():
+        crudo += parte
+        if len(crudo) > MAX_CUERPO:
+            raise CuerpoInvalido(413, "cuerpo demasiado grande")
+    if not crudo.strip():
+        return {}
+    try:
+        cuerpo = json.loads(crudo)
+    except (json.JSONDecodeError, UnicodeDecodeError) as ex:
+        raise CuerpoInvalido(400, "JSON inválido") from ex
+    if not isinstance(cuerpo, dict):
+        raise CuerpoInvalido(400, "se esperaba un objeto JSON")
+    return cuerpo
+
+
+def _texto(v: object, tope: int) -> str | None:
+    """`quien` o `motivo`: texto recortado al tope; otra cosa (número, lista) no cuenta."""
+    return v.strip()[:tope] if isinstance(v, str) else None
+
+
+def _mismo_origen(request: Request) -> bool:
+    """Contra CSRF: el formulario tiene que venir de esta misma Central (Origin o, si no está, Referer)."""
+    origen = request.headers.get("origin") or request.headers.get("referer")
+    if not origen:
+        return False
+    return urlsplit(origen).netloc == request.headers.get("host", "")
 
 
 def crear_app(almacen: AlmacenCentral, token: str | None = None) -> Starlette:
     def autorizado(request: Request) -> bool:
         if not token:
             return True
-        return hmac.compare_digest(request.headers.get("authorization", ""), f"Bearer {token}")
+        return hmac.compare_digest(request.headers.get("authorization", "").encode(), f"Bearer {token}".encode())
+
+    def protegida(manejador):
+        """La API: token (si hay) y cuerpo validado; un cuerpo inválido es un 4xx, nunca un 500."""
+        async def envuelta(request: Request) -> Response:
+            if not autorizado(request):
+                return JSONResponse({"error": "no autorizado"}, status_code=401)
+            try:
+                return await manejador(request)
+            except CuerpoInvalido as ex:
+                return JSONResponse({"error": ex.mensaje}, status_code=ex.estado)
+        return envuelta
 
     async def salud(_r: Request) -> Response:
         return JSONResponse({"ok": True})
 
     async def sync(request: Request) -> Response:
-        if not autorizado(request):
-            return JSONResponse({"error": "no autorizado"}, status_code=401)
-        cuerpo = await request.json()
-        n = almacen.recibir(cuerpo.get("items") or [])
+        items = (await _json(request)).get("items") or []
+        if not isinstance(items, list) or not all(isinstance(i, dict) for i in items):
+            raise CuerpoInvalido(400, "items debe ser una lista de objetos")
+        try:
+            n = almacen.recibir(items)
+        except (KeyError, TypeError, ValueError) as ex:
+            raise CuerpoInvalido(400, f"item mal formado: {type(ex).__name__}") from ex
         return JSONResponse({"ok": True, "recibidos": n})
 
-    async def sync_decisiones(request: Request) -> Response:
-        if not autorizado(request):
-            return JSONResponse({"error": "no autorizado"}, status_code=401)
+    async def sync_decisiones(_r: Request) -> Response:
         almacen.contacto()
         return JSONResponse({"decisiones": almacen.decisiones("enviada")})
 
@@ -62,30 +158,33 @@ def crear_app(almacen: AlmacenCentral, token: str | None = None) -> Starlette:
         return JSONResponse({"orden": o, "decisiones": almacen.decisiones(orden_id=o["id"])})
 
     async def api_decidir(request: Request) -> Response:
-        try:
-            cuerpo = await request.json()
-        except json.JSONDecodeError:
-            cuerpo = {}
+        cuerpo = await _json(request)
         ok, msg, d = almacen.decidir(request.path_params["orden_id"], request.path_params["accion"],
-                                     cuerpo.get("quien"), cuerpo.get("motivo"))
+                                     _texto(cuerpo.get("quien"), MAX_QUIEN), _texto(cuerpo.get("motivo"), MAX_MOTIVO))
         return JSONResponse({"ok": ok, "mensaje": msg, "decision": d}, status_code=200 if ok else 409)
 
     async def web_decidir(request: Request) -> Response:
-        form = await request.form()
+        if not _mismo_origen(request):
+            return JSONResponse({"error": "formulario de otro origen"}, status_code=403)
+        largo = request.headers.get("content-length")
+        if largo and largo.isdigit() and int(largo) > MAX_CUERPO:
+            return JSONResponse({"error": "cuerpo demasiado grande"}, status_code=413)
+        form = await request.form(max_files=0, max_fields=10)
         ok, msg, _ = almacen.decidir(request.path_params["orden_id"], request.path_params["accion"],
-                                     str(form.get("quien") or ""), str(form.get("motivo") or ""))
-        return RedirectResponse(f"/?mensaje={'' if ok else 'error: '}{msg}", status_code=303)
+                                     _texto(form.get("quien"), MAX_QUIEN), _texto(form.get("motivo"), MAX_MOTIVO))
+        return RedirectResponse("/?" + urlencode({"mensaje": ("" if ok else "error: ") + msg}), status_code=303)
 
     async def inicio(request: Request) -> Response:
         return HTMLResponse(_pagina(almacen, request.query_params.get("mensaje")))
 
     return Starlette(routes=[
         Route("/", inicio), Route("/salud", salud),
-        Route("/api/sync", sync, methods=["POST"]), Route("/api/sync/decisiones", sync_decisiones),
-        Route("/api/ordenes", api_ordenes), Route("/api/ordenes/{orden_id}", api_orden),
-        Route("/api/ordenes/{orden_id}/{accion}", api_decidir, methods=["POST"]),
+        Route("/api/sync", protegida(sync), methods=["POST"]),
+        Route("/api/sync/decisiones", protegida(sync_decisiones)),
+        Route("/api/ordenes", protegida(api_ordenes)), Route("/api/ordenes/{orden_id}", protegida(api_orden)),
+        Route("/api/ordenes/{orden_id}/{accion}", protegida(api_decidir), methods=["POST"]),
         Route("/ordenes/{orden_id}/{accion}", web_decidir, methods=["POST"]),
-    ])
+    ], middleware=[Middleware(_Cabeceras)])
 
 
 def _iso(t: datetime | None) -> str | None:

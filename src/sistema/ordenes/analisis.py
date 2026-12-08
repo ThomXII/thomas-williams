@@ -101,8 +101,8 @@ class Analizador:
         if self.otros_equipos is not None:
             try:
                 contexto = contexto | {"otros_equipos": self.otros_equipos()}
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception as ex:  # noqa: BLE001 — el estado de los otros equipos es contexto opcional
+                log.debug("Sin estado de los otros equipos para %s: %s", equipo, ex)
         s = sintomas_de_evento(equipo, tipo_equipo(equipo), flujo["tipo"], contexto, fotos, seguridad)
         previa = await self._evidencia_previa(s, flujo, ts)
         historial, faltantes = await self._historial(equipo, ts, flujo["id"])

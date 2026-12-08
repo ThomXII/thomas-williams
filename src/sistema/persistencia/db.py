@@ -12,6 +12,8 @@ from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 from psycopg_pool import AsyncConnectionPool
 
+from .sql import asignaciones
+
 log = logging.getLogger(__name__)
 
 
@@ -82,7 +84,7 @@ class Db:
     async def actualizar_nota(self, nota_id: str, **campos: Any) -> None:
         if not campos:
             return
-        columnas = ", ".join(f"{k} = %s" for k in campos)
+        columnas = asignaciones(campos, nombrados=False)
         async with self.pool.connection() as c:
             await c.execute(f"UPDATE notas SET {columnas}, actualizada_en = now() WHERE id = %s",
                             (*campos.values(), nota_id))

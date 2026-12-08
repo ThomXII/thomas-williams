@@ -18,9 +18,10 @@ dependencies = [
 [project.optional-dependencies]
 # STT local: va en la imagen del agente. Separado para poder correr los tests sin CTranslate2.
 # faster-whisper 1.1.1 importa `requests`, que huggingface-hub>=1 ya no trae.
-stt = ["faster-whisper==1.1.1", "huggingface-hub>=0.23,<1", "requests>=2.31"]
+# filelock (de huggingface-hub) >= 4.3: las anteriores tienen CVE abiertos (pip-audit, docs/seguridad.md).
+stt = ["faster-whisper==1.1.1", "huggingface-hub>=0.23,<1", "requests>=2.31", "filelock>=4.3"]
 # RAG: embeddings locales (ONNX, CPU). MCP: servidor de datos (streamable HTTP y stdio).
-rag = ["fastembed>=0.5,<1"]
+rag = ["fastembed>=0.5,<1", "filelock>=4.3"]
 mcp = ["mcp>=1.9,<2", "uvicorn>=0.30"]
 # Central de mantenimiento (oficina): web, API y CLI del planificador, supervisor e inspector.
 central = ["starlette>=0.37", "uvicorn>=0.30", "python-multipart>=0.0.9"]
@@ -35,6 +36,21 @@ where = ["src"]
 
 [tool.setuptools.package-data]
 sistema = ["persistencia/migraciones/*.sql", "prompts/*.md", "manifiestos/*.yaml", "manifiestos/*.txt"]
+
+[tool.ruff.lint]
+# Errores, bugbear (B) y async: lo que puede ser un bug. B023/B905: los cierres se usan en la misma vuelta (sorted).
+select = ["F", "E9", "B", "ASYNC"]
+ignore = ["B008", "B023", "B905", "ASYNC110", "ASYNC240"]
+
+[tool.ruff.lint.per-file-ignores]
+# Las pruebas de integración esperan procesos y sockets reales a propósito.
+"tests/**" = ["ASYNC109", "ASYNC221"]
+
+[tool.bandit]
+# Revisado (docs/seguridad.md): B101 assert solo para estrechar tipos; B104 bind 0.0.0.0 dentro del contenedor;
+# B608 SQL con nombres de columna validados (persistencia/sql.py) y valores siempre como parámetros; B311 random en
+# las pruebas sintéticas; B404/B603/B607 git rev-parse en evaluar.py, sin entrada del usuario.
+skips = ["B101", "B104", "B608", "B311", "B404", "B603", "B607"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

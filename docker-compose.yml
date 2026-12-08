@@ -64,6 +64,7 @@ services:
       dockerfile: docker/agente.Dockerfile
       args:
         STT_MODELO: ${STT_MODELO:-small}
+    security_opt: ["no-new-privileges:true"]
     environment:
       <<: *proxy
       SISTEMA_NOMBRE: ${SISTEMA_NOMBRE:-sistema-pia3}
@@ -122,6 +123,7 @@ services:
     build:
       context: .
       dockerfile: docker/mcp.Dockerfile
+    security_opt: ["no-new-privileges:true"]
     environment:
       <<: *proxy
       PLANTA_URL: http://sim:8100
@@ -156,7 +158,11 @@ services:
     networks: [planta-control]
     labels:
       academia.rol: oficina
-    ports: ["${CENTRAL_PUERTO:-8200}:8200"]
+    # La guía oficial de operación pide poder abrir la Central desde otra computadora: por eso escucha en todas las
+    # interfaces. La web no tiene login; fuera de la red de la clase, CENTRAL_BIND=127.0.0.1 (o un proxy con login)
+    # y CENTRAL_TOKEN largo para la API (docs/seguridad.md).
+    ports: ["${CENTRAL_BIND:-0.0.0.0}:${CENTRAL_PUERTO:-8200}:8200"]
+    security_opt: ["no-new-privileges:true"]
     environment:
       CENTRAL_TOKEN: ${CENTRAL_TOKEN:-}
       LOG_LEVEL: ${LOG_LEVEL:-INFO}

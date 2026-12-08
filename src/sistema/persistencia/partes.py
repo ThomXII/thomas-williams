@@ -16,6 +16,7 @@ from psycopg_pool import AsyncConnectionPool
 
 from ..dominio import ids
 from ..dominio.parte import Fila
+from .sql import asignaciones
 
 _JSON_PARTE = {"extraccion", "filas", "metricas"}
 _ABIERTOS = ("pendiente", "preguntando", "borrador")
@@ -77,7 +78,7 @@ class RepoPartes:
         if not campos:
             return
         valores = [Jsonb(_jsonable(v)) if k in _JSON_PARTE else v for k, v in campos.items()]
-        columnas = ", ".join(f"{k} = %s" for k in campos)
+        columnas = asignaciones(campos, nombrados=False)
         async with self.pool.connection() as c:
             await c.execute(f"UPDATE partes SET {columnas}, actualizado_en = now() WHERE nota_id = %s",
                             (*valores, nota_id))

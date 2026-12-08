@@ -1,0 +1,17 @@
+# Solo entra al contexto lo que las imágenes copian (pyproject.toml, README.md y src/).
+.git
+.github
+.venv
+venv
+.env
+.env.*
+**/__pycache__
+**/*.pyc
+.pytest_cache
+.ruff_cache
+*.egg-info
+build
+tests
+evaluacion
+informes-ci
+docs

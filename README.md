@@ -68,6 +68,75 @@ los servicios `broker`, `sim` y `enlace`). Este repositorio **no** modifica el s
    docker compose exec agente python -m sistema.observabilidad slo --horas 24
    ```
 
+## Ejemplo: recorrido completo de una orden
+
+**Mensaje de planta → interpretación → evento → análisis y evidencia → orden → aprobación → ejecución y cierre**,
+con la orden `OT-SIS-0002` de la B-102 en `tormenta-perfecta`. Los mensajes de los pasos 1 a 5 son los que publicó
+el sistema en la corrida de la evaluación (recortados); los pasos 6 a 8 los hacen personas en la Central.
+
+1. **Mensaje de planta** (`planta/recorridas`, 14:16). El operador graba en la recorrida: *«El de la derecha me dio
+   uno coma uno de diferencial. La de la punta está en ciento quince kilos de descarga. Ah, y la dos está en mil
+   seiscientos cincuenta de descarga, el rodamiento me dio sesenta y cinco grados con la pistola, hace un golpeteo
+   metálico.»*
+2. **Interpretación**. STT local, primero el detector de seguridad (no hay condición insegura) y después el parte
+   por voz. El sistema le muestra el borrador en la tablet (`sistema/tablet`) y el operador lo confirma:
+
+   ```text
+   Entendí esto de tu nota: el filtro B, 1,1 kg/cm² de diferencial; la uno, 115 kg/cm² de descarga; la dos,
+   1650 psi de descarga; la dos, 65 °C de temperatura del rodamiento; la dos, golpeteo metálico.
+   ```
+
+3. **Evento**. La detección cruza el parte confirmado con la tendencia de los sensores y publica un `Escalado`
+   (`sistema/eventos`). Los demás equipos de la nota quedan `SinNovedad`:
+
+   ```json
+   {"id": "EV-NOTA-00005-B-102", "tipo": "Escalado", "equipo": "B-102", "origen": "parte",
+    "parte_id": "PARTE-NOTA-00005", "resumen": "B-102: el operador informó: golpeteo metálico. Tendencia 6 h:
+    presion_succion 1,25 → 2,78, presion_descarga 115,7 → 113,4, temperatura_aceite 48,8 → 58,9"}
+   ```
+
+4. **Análisis y evidencia**. El flujo `COR-EV-NOTA-00005-B-102` (checkpoint en PostgreSQL) pasa por `recibido →
+   analizado → revisado`. El diagnóstico en código ordena las causas con el parte, la tendencia, el historial y las
+   citas del manual. El LLM local solo explica entre las candidatas. El revisor comprueba que cada cita exista y
+   esté vigente y que cada repuesto salga de la lista de materiales. Resultado: F02, válvulas de succión/descarga
+   gastadas (MBP-4 §6.4, TX350-D §8.4), que se resuelve con `T-B-VAL` y un `TX-VAL-KIT`.
+5. **Orden y reglas** (`sistema/ordenes`). Se publica el `Borrador` y las reglas MBP-4 (código) lo dejan
+   **pendiente con motivo**: no se aprueba sola, porque parar la B-102 deja la planta sin bomba de reserva.
+
+   ```json
+   {"id": "OT-SIS-0002", "estado": "PendienteAprobacion", "equipo": "B-102", "evento_ids": ["EV-NOTA-00005-B-102"],
+    "tareas": ["T-B-VAL"], "detiene_equipo": true, "reduce_inyeccion": true, "ejecutor": "propio",
+    "repuestos": [{"codigo": "TX-VAL-KIT", "cantidad": 1.0}],
+    "motivo": "reduce la inyección: detiene B-102 y no hay bomba de reserva disponible (B-101 marcha, B-103 mantenimiento)"}
+   ```
+
+   Los escalados posteriores del mismo equipo (golpeteo a las 20:12, vibración alta sostenida a las 22:15) **no
+   abren otra orden**: se suman a `evento_ids` de esta, que sigue pendiente con el mismo id.
+6. **Aprobación humana** (Central, <http://localhost:8200>, o CLI). El planificador ve la orden con el motivo, el
+   costo y la disponibilidad de los repuestos, y decide. Quién y por qué quedan registrados:
+
+   ```bash
+   docker compose exec central python -m sistema.central.cli aprobar OT-SIS-0002 --quien "Juan Pablo" --motivo "B-103 vuelve de mantenimiento a las 8"
+   ```
+
+   La planta baja la decisión por el enlace (cada 5 s; sin enlace espera en la Central) y la orden pasa a
+   `Aprobada` en `sistema/ordenes`.
+7. **Ejecución y cierre**. La cuadrilla hace el trabajo y lo cierra por voz (`planta/cierres`). STT local, parte de
+   cierre y diferencias contra la orden (tareas, repuestos, horas, prueba). La orden pasa a `Ejecutada`.
+8. **Cierre administrativo**. El trabajo es propio, así que lo cierra el supervisor (si fuera de la contratista, el
+   inspector lo certifica con el habilita y el monto, o lo observa con motivo):
+
+   ```bash
+   docker compose exec central python -m sistema.central.cli cerrar OT-SIS-0002 --quien supervisor
+   ```
+
+   La orden queda `Cerrada`, que también se publica en `sistema/ordenes`.
+
+Todo el recorrido, con los spans, la auditoría de cada decisión (seguridad, reglas, LLM, persona) y las transiciones,
+se ve con `docker compose exec agente python -m sistema.observabilidad traza OT-SIS-0002`. Una orden que cumple las
+reglas se salta el paso 6: en el mismo escenario, `OT-SIS-0001` (F-201A, `T-F-CAR`, ΔP alta sostenida) sale
+`Aprobada` por las reglas a las 08:24 y queda `Ejecutada` a las 14:48.
+
 ## Cómo probarlo
 
 ```bash
@@ -241,8 +310,11 @@ pieza**: `ANALISIS_LLM=false`, sacar `NVIDIA_API_KEY`, `MANIFIESTO=pia3-2.0.0`, 
   puede perder los últimos segundos de auditoría. Las decisiones en sí no se pierden (órdenes, transiciones, decisiones
   de personas y checkpoints se escriben en la base antes de publicar); lo que se perdería es su registro duplicado en
   `auditoria`.
-- **Corrector oficial**: en el commit fijado D1 lanza `TypeError` con una pendiente bien decidida con motivo; la
-  evaluación usa la misma función con `bool(ok)` y lo avisa. G2 y G3 están desactivados en la rúbrica.
+- **Corrector oficial**: en el commit fijado (`ab65b95`), D1 lanza `TypeError` con una pendiente bien decidida con
+  motivo. El repo oficial lo arregló en `d361e2d` con `bool(ok)`, la misma corrección que ya aplica
+  `evaluacion/eval_ordenes.py`. Ese commit solo toca `correccion/puntuar.py` y no el contrato, así que el pin de
+  `pyproject.toml` sigue igual. Para correr el corrector, usar el repo oficial actualizado. G2 y G3 están
+  desactivados en la rúbrica.
 
 ## Decisiones
 

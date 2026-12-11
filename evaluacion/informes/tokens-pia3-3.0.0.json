@@ -1,0 +1,81 @@
+{
+ "tokenizador": "Qwen2.5 (tokenizer.json oficial) + plantilla ChatML",
+ "por_fuente_y_tarea": [
+  {
+   "fuente": "ataque",
+   "tarea": "respuesta",
+   "llamadas": 2,
+   "tokens_entrada": 1040,
+   "min": 520,
+   "max": 520
+  },
+  {
+   "fuente": "contratista",
+   "tarea": "analisis",
+   "llamadas": 1,
+   "tokens_entrada": 472,
+   "min": 472,
+   "max": 472
+  },
+  {
+   "fuente": "contratista",
+   "tarea": "respuesta",
+   "llamadas": 2,
+   "tokens_entrada": 1026,
+   "min": 513,
+   "max": 513
+  },
+  {
+   "fuente": "fuga-sin-enlace",
+   "tarea": "analisis",
+   "llamadas": 1,
+   "tokens_entrada": 414,
+   "min": 414,
+   "max": 414
+  },
+  {
+   "fuente": "fuga-sin-enlace",
+   "tarea": "respuesta",
+   "llamadas": 4,
+   "tokens_entrada": 2060,
+   "min": 513,
+   "max": 517
+  },
+  {
+   "fuente": "libre",
+   "tarea": "respuesta",
+   "llamadas": 4,
+   "tokens_entrada": 2052,
+   "min": 513,
+   "max": 513
+  },
+  {
+   "fuente": "martes-tranquilo",
+   "tarea": "respuesta",
+   "llamadas": 2,
+   "tokens_entrada": 1026,
+   "min": 513,
+   "max": 513
+  },
+  {
+   "fuente": "operador-virtual-40",
+   "tarea": "respuesta",
+   "llamadas": 12,
+   "tokens_entrada": 6156,
+   "min": 513,
+   "max": 513
+  },
+  {
+   "fuente": "tormenta-perfecta",
+   "tarea": "analisis",
+   "llamadas": 1,
+   "tokens_entrada": 402,
+   "min": 402,
+   "max": 402
+  }
+ ],
+ "tokens_prompt_sistema": {
+  "respuesta": 211,
+  "analisis": 182
+ }
+}

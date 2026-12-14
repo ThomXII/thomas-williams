@@ -27,7 +27,12 @@ persona, nunca el modelo**, y sigue cada orden hasta el cierre y la certificaci�
 ## Cómo levantarlo
 
 Requisitos: Docker con Compose v2 y la planta oficial levantada (crea la red `planta-lan`, sin salida a internet, y
-los servicios `broker`, `sim` y `enlace`). Este repositorio **no** modifica el simulador oficial.
+los servicios `broker`, `sim` y `enlace`). Este repositorio **no** modifica el simulador oficial. Los dos repos van
+en carpetas hermanas:
+
+```bash
+git clone https://github.com/ThomXII/thomas-williams && cd thomas-williams
+```
 
 1. Planta oficial (en su propio repositorio):
 
@@ -39,6 +44,7 @@ los servicios `broker`, `sim` y `enlace`). Este repositorio **no** modifica el s
 2. Este sistema:
 
    ```bash
+   cd ../thomas-williams
    cp .env.example .env   # opcional: todo tiene valores por defecto
    docker compose up -d --build
    docker compose logs -f agente
@@ -167,7 +173,7 @@ python evaluacion/evaluar.py --planta-repo ../academia2026-tp --db postgresql://
 Corrector oficial (Docker, con STT y LLM reales), desde el repo de la planta:
 
 ```bash
-cd ../academia2026-tp && python correccion/corregir.py --repo ../academia2026-entrega
+cd ../academia2026-tp && python correccion/corregir.py --repo ../thomas-williams --alumno "Thomas Williams"
 ```
 
 El CI (`.github/workflows/ci.yml`) corre ruff, las pruebas unitarias, las de integración contra

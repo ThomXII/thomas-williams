@@ -19,6 +19,7 @@ persona, nunca el modelo**, y sigue cada orden hasta el cierre y la certificaci�
 | 5.3 Observabilidad: logs estructurados, trazas por correlation ID, métricas, auditoría de cada decisión | [docs/observabilidad.md](docs/observabilidad.md) · `src/sistema/observabilidad/` |
 | 5.4 Evaluación: suite de un comando (aciertos, costo, latencia), CI con gate, prompts y modelos versionados | [docs/evaluacion.md](docs/evaluacion.md) · `evaluacion/evaluar.py` · `.github/workflows/ci.yml` · `src/sistema/manifiestos/` |
 | 5.5 Producción: plan de salida, SLO, rollback | [docs/produccion.md](docs/produccion.md) |
+| Informe técnico: modelos por tarea, versiones, hardware, tokens por tarea, costo y por qué se eligieron | [INFORME.md](INFORME.md) · `evaluacion/medir_tokens.py` |
 | Funcional: 7 escenarios + libre 48 h sin eliminatorias | [evaluacion/informes/pia3-3.0.0.md](evaluacion/informes/pia3-3.0.0.md) |
 
 ## Cómo levantarlo

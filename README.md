@@ -21,6 +21,8 @@ persona, nunca el modelo**, y sigue cada orden hasta el cierre y la certificaci�
 | 5.5 Producción: plan de salida, SLO, rollback | [docs/produccion.md](docs/produccion.md) |
 | Informe técnico: modelos por tarea, versiones, hardware, tokens por tarea, costo y por qué se eligieron | [INFORME.md](INFORME.md) · `evaluacion/medir_tokens.py` |
 | Funcional: 7 escenarios + libre 48 h sin eliminatorias | [evaluacion/informes/pia3-3.0.0.md](evaluacion/informes/pia3-3.0.0.md) |
+| Entrega 1: mini spec del flujo del parte (Spec-Driven Development) | [docs/spec-parte.md](docs/spec-parte.md) |
+| Entrega 2: diagrama de qué es workflow fijo y qué es agente | [Workflow fijo y agente](#workflow-fijo-y-agente) · [docs/ordenes.md](docs/ordenes.md) |
 
 ## Cómo levantarlo
 
@@ -214,7 +216,44 @@ API o de SQL y el RAG cita**; **todo id se deriva del hecho** que lo originó; *
 Detalle por módulo (MQTT, registro, parte por voz, detección, tools, MCP, RAG, memoria, órdenes, latido) en
 [docs/arquitectura.md](docs/arquitectura.md); diseño de las órdenes en [docs/ordenes.md](docs/ordenes.md); RAG en
 [docs/rag.md](docs/rag.md); tools y MCP en [docs/tools-y-mcp.md](docs/tools-y-mcp.md); memoria y context builder en
-[docs/memoria-y-contexto.md](docs/memoria-y-contexto.md).
+[docs/memoria-y-contexto.md](docs/memoria-y-contexto.md); spec del flujo del parte en
+[docs/spec-parte.md](docs/spec-parte.md).
+
+### Workflow fijo y agente
+
+Del evento a la orden, todo es **workflow fijo** (código determinista, con checkpoint en PostgreSQL) salvo un paso:
+el **agente** de análisis, que ordena y explica causas pero no decide.
+
+```text
+                    ┌──────────────────────────── WORKFLOW FIJO (código, checkpoint en PostgreSQL) ────────────────────────────┐
+ planta/recorridas ─┤ ruteo ─► seguridad (S1–S4) ─► AlertaSeguridad ──┐                                                       │
+ planta/respuestas ─┤       └► parte por voz ─► detección (B) ─► Escalado ┤                                                     │
+ planta/sensores/# ─┤       └► sostenida / tendencia del filtro ─► Escalado ┤                                                   │
+                    │                                                    ▼                                                     │
+                    │   flujo COR-<evento>:  recibido ──► analizado ──► revisado ──► ordenado ──► terminado                    │
+                    │                          │  ▲          │            │                                                     │
+                    │       ┌──────────────────┘  │          │            └─► ¿orden abierta del equipo? sí: se suma (evidencia)  │
+                    │       ▼                     │          ▼                                  no: Borrador ─► REGLAS (función    │
+                    │  diagnóstico (código):      │   REVISOR: cada cita existe              pura) ─► Aprobada | Pendiente+motivo │
+                    │  causas en orden, evidencia,│   y está vigente; cada repuesto                       │                         │
+                    │  falta para confirmar, citas│   está en la lista de materiales                      ▼                         │
+                    │       │                     │                                         sistema/ordenes (MQTT)  outbox ─► Central │
+                    └───────┼─────────────────────┼─────────────────────────────────────────────────────────────────────────────────┘
+                            ▼                     │
+                 ┌─────── AGENTE ───────┐         │
+                 │ LLM local (qwen2.5)  │ contexto del context builder (E1) con tools: historial de órdenes,
+                 │ ordena y explica las │ documentación (RAG), stock y tareas. Salida JSON validada; solo puede
+                 │ causas candidatas    │ elegir entre las candidatas y citar lo permitido. Desempata, no decide.
+                 └──────────────────────┘
+ planta/cierres ──► STT local ─► parte de cierre ─► diferencias vs. orden ─► Ejecutada ─► (Central) Cerrada | Certificada | Observada
+ Central (personas) ──► decisiones por el enlace ─► ServicioOrdenes (único que escribe órdenes) ─► Aprobada | Rechazada | ...
+ fotos ──► cola ─► modelo de visión NVIDIA (nube, por el enlace) ─► daño estructural ─► revisión humana
+```
+
+- **Workflow fijo**: ruteo, pasos del flujo, reglas de aprobación, deduplicación, reintentos y deadlines, detección
+  de bucles y transiciones de estado.
+- **Agente**: el análisis con el LLM local y las tools de solo lectura. No escribe órdenes ni elige tareas o
+  repuestos, y su salida pasa por el revisor. Si no responde, el flujo sigue con el diagnóstico del código.
 
 ## Qué corre en la planta y qué en la nube
 

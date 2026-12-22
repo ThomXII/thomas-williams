@@ -125,6 +125,22 @@ def test_cambio_de_cartuchos_no_es_tendencia():
     assert tf.evaluar("F-201A", dp, q, dp[-1][0]) is None
 
 
+def test_planta_acelerada_una_lectura_cada_15_min():
+    """El corrector oficial corre a x1800: 24 lecturas en 6 h. La colmatación se tiene que ver igual."""
+    dp, q = serie(T0, 6, 1.05, 0.011, paso_min=15)
+    dp = [(t, v + (0.01 if i % 2 else -0.01)) for i, (t, v) in enumerate(dp)]
+    t = tf.evaluar("F-201B", dp, q, dp[-1][0])
+    assert t.muestras == 24 and t.escalar
+
+
+def test_pocas_lecturas_con_ruido_no_alcanzan():
+    """Con el ruido suficiente la pendiente pasa el umbral por casualidad: se le descuenta su error."""
+    dp, q = serie(T0, 3.5, 1.05, 0.005, paso_min=15)
+    dp = [(t, v + (0.03 if i % 2 else -0.03)) for i, (t, v) in enumerate(dp)]
+    t = tf.evaluar("F-201B", dp, q, dp[-1][0])
+    assert t.pendiente_por_hora >= tf.PENDIENTE_MINIMA and t.error_pendiente > 0 and not t.escalar
+
+
 def test_pocos_datos_o_bombas_paradas():
     dp, q = serie(T0, 2, 1.05, 0.01)
     assert tf.evaluar("F-201B", dp, q, dp[-1][0]) is None

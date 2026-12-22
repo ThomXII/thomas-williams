@@ -8,6 +8,9 @@ que su vida típica (25 a 35 días el primario, 40 a 50 el secundario), es colma
 - ΔP corregida = ΔP medida × (2.400 / caudal actual)² (FC48-3 §7.1); el caudal es el del colector (FT-401).
 - Pendiente de la ΔP corregida en las últimas horas (mínimos cuadrados), solo desde el último salto (un cambio de
   cartuchos o un bypass no es una tendencia).
+- No depende del ritmo de muestreo: con la planta acelerada llega una lectura cada 15 min (24 en 6 h) en vez de una
+  cada 5. Alcanza con pocas muestras si cubren 3 h, pero a la pendiente se le descuenta su error estándar: con
+  pocas lecturas o mucho ruido hace falta una suba más clara.
 - Escala si la pendiente es varias veces la de la vida típica y, a ese ritmo, llega al valor de cambio antes de que
   pueda llegar un pedido al central.
 """
@@ -26,7 +29,7 @@ PENDIENTE_MINIMA = 0.004        # kg/cm² por hora: debajo de esto es ruido
 HORIZONTE_H = 120.0             # 5 días: lo que tarda en llegar un pedido del central (MBP-4 §14.1)
 VENTANA = timedelta(hours=6)
 SPAN_MINIMO = timedelta(hours=3)
-MUESTRAS_MINIMAS = 30
+MUESTRAS_MINIMAS = 12           # 3 h a una lectura cada 15 min
 SALTO = 0.08                    # kg/cm² entre dos muestras seguidas: cambio de cartuchos, bypass o arranque
 CAUDAL_MINIMO = 600.0           # con menos caudal (bombas paradas) la corrección no tiene sentido
 
@@ -46,10 +49,11 @@ class Tendencia:
     muestras: int
     desde: datetime
     hasta: datetime
+    error_pendiente: float = 0.0             # error estándar de la pendiente (kg/cm² por hora)
 
     @property
     def acelerada(self) -> bool:
-        return self.pendiente_por_hora >= max(PENDIENTE_MINIMA, FACTOR_ACELERADA * self.normal_por_hora)
+        return self.pendiente_por_hora - self.error_pendiente >= max(PENDIENTE_MINIMA, FACTOR_ACELERADA * self.normal_por_hora)
 
     @property
     def escalar(self) -> bool:
@@ -57,6 +61,7 @@ class Tendencia:
 
     def a_dict(self) -> dict:
         return {"pendiente_corregida_por_hora": round(self.pendiente_por_hora, 4),
+                "error_pendiente_por_hora": round(self.error_pendiente, 4),
                 "pendiente_vida_tipica_por_hora": round(self.normal_por_hora, 4),
                 "dp_corregido": round(self.dp_corregido, 3),
                 "horas_a_cambio": round(self.horas_a_cambio, 1) if self.horas_a_cambio is not None else None,
@@ -99,8 +104,10 @@ def evaluar(tag: str, dp: list[tuple[datetime, float]], caudal: list[tuple[datet
         return None
     pendiente = sum((x - mx) * (y - my) for x, y in zip(xs, ys)) / den
     actual = my + pendiente * (xs[-1] - mx)
+    residuos = sum((y - my - pendiente * (x - mx)) ** 2 for x, y in zip(xs, ys))
+    error = (residuos / (len(xs) - 2) / den) ** 0.5
     normal = (DP_CAMBIO - DP_NUEVO) / (vida * 24)
     horas = (DP_CAMBIO - actual) / pendiente if pendiente > 0 else None
     if horas is not None and horas < 0:
         horas = 0.0
-    return Tendencia(pendiente, normal, actual, horas, len(puntos), puntos[0][0], puntos[-1][0])
+    return Tendencia(pendiente, normal, actual, horas, len(puntos), puntos[0][0], puntos[-1][0], error)

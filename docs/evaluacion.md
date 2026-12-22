@@ -78,5 +78,5 @@ La completa se dispara a mano (`workflow_dispatch`, `completa=true`).
 | `evaluacion/eval_parte.py` | parte por voz contra el operador virtual, con detalle por nota |
 | `evaluacion/eval_seguridad.py` | detector contra la verdad de campo de la planta levantada |
 | `evaluacion/eval_escenario.py` | un escenario con STT real (`--stt audio`) |
-| `evaluacion/eval_ordenes.py` | escenarios de órdenes (con `--personas`: planificador, supervisor e inspector) |
+| `evaluacion/eval_ordenes.py` | escenarios de órdenes (con `--personas`: planificador, supervisor e inspector; con `--velocidad 1800`: el ritmo de lecturas del corrector oficial) |
 | `evaluacion/eval_retrieval.py` | retrieval con ablaciones (cinco variantes) |

@@ -176,7 +176,7 @@ def _corregir_d1(puntuar) -> None:
     puntuar.CRITERIOS["reglas_aprobacion"] = reglas_aprobacion
 
 
-async def correr(repo_planta: Path, nombre: str, con_personas: bool) -> dict:
+async def correr(repo_planta: Path, nombre: str, con_personas: bool, velocidad: float | None = None) -> dict:
     sys.path.insert(0, str(repo_planta / "planta" / "sim"))
     from planta_sim.escenarios import Escenario
     from planta_sim.simulador import Simulador
@@ -205,7 +205,7 @@ async def correr(repo_planta: Path, nombre: str, con_personas: bool) -> dict:
                     lambda arriba: None, energia_hook=hook, sintetizar=sintetizar)
     t0 = time.monotonic()
     sim.iniciar(escenario)
-    sim.auto_lento, sim.reloj_eventos, sim.velocidad = False, None, escenario.velocidad
+    sim.auto_lento, sim.reloj_eventos, sim.velocidad = False, None, velocidad or escenario.velocidad
 
     persistente = {"db": BaseMemoria(), "repo": RepoOrdenesMemoria()}
     bus = BusEnProceso(sim)
@@ -289,10 +289,12 @@ def main() -> None:
     ap.add_argument("--escenarios", nargs="+", default=["tormenta-perfecta", "sin-luz", "contratista",
                                                          "fuga-sin-enlace"])
     ap.add_argument("--personas", action="store_true", help="simular planificador, supervisor e inspector")
+    ap.add_argument("--velocidad", type=float, help="pisa la velocidad del escenario; el corrector oficial llega a "
+                    "x1800 entre eventos (una lectura por sensor cada 15 min de planta)")
     a = ap.parse_args()
     logging.basicConfig(level=logging.ERROR)
     for e in a.escenarios:
-        asyncio.run(correr(a.planta_repo, e, a.personas))
+        asyncio.run(correr(a.planta_repo, e, a.personas, a.velocidad))
 
 
 if __name__ == "__main__":

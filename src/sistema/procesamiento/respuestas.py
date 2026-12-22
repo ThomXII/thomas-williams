@@ -116,6 +116,11 @@ class InterpreteRespuestas:
 
     # ------------------------------------------------------------------ borradores
 
+    def es_repregunta(self, texto: str) -> bool:
+        """El operador contestó con otra pregunta ("¿Confirmar qué?") y no nombró ni un equipo ni un número: no hay
+        ninguna corrección que sacar de ahí, tampoco para el LLM."""
+        return "?" in texto and not numeros_en(self.ext.preparar(texto)) and not self.cat.mencionados(texto)
+
     def sobre_borrador(self, texto: str, filas: list[Fila]) -> Interpretacion:
         marcado = self.ext.preparar(texto)
         filas = [f.model_copy() for f in filas]

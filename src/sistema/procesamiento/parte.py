@@ -361,7 +361,8 @@ class AgenteParte:
         interprete = InterpreteRespuestas(cat)
         it = interprete.sobre_borrador(texto, filas)
         met = dict(parte.get("metricas") or {})
-        if it.tipo == "no_entendido" and self.llm is not None:
+        # Los partes van de a uno: una llamada inútil al LLM demora las notas que siguen.
+        if it.tipo == "no_entendido" and self.llm is not None and not interprete.es_repregunta(texto):
             presupuesto = self._presupuesto(met)
             try:
                 por_llm = await asyncio.wait_for(

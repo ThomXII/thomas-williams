@@ -13,17 +13,24 @@ import threading
 import time
 from dataclasses import dataclass
 
+from ..dominio.transcripcion import corregir
+
 log = logging.getLogger(__name__)
 
 # Lista cerrada de modelos de transcripción: faster-whisper, pesos abiertos, corren en CPU dentro de la PC de planta.
 MODELOS_STT_AUTORIZADOS = frozenset({"tiny", "base", "small", "medium"})
 
-# Vocabulario de planta para sesgar la decodificación (nombres de equipos, unidades y jerga de recorrida).
+# Contexto para la decodificación: Whisper sigue el vocabulario y la forma de lo que "ya se dijo". Con frases de
+# recorrida completas acierta más que con una lista de palabras (mediciones en docs/evaluacion.md). Los valores son a
+# propósito raros para esta planta: si fueran los habituales, empujarían a oírlos. Los avisos de seguridad están porque
+# con ruido "olor a gas" se oía "algo que acá es" y no salía la alerta.
 PROMPT_PLANTA = (
-    "Recorrida de la planta de inyección. La uno, la dos, la tres, la del medio, la de reserva. "
-    "El filtro A, el filtro B, el primario, el secundario, el pulmón, el caudalímetro. "
-    "Presión de descarga en kilos, psi o bar; diferencial de uno ocho; empaquetadura, goteo, rodamiento, "
-    "visor de aceite, correas, acople, la pistola."
+    "Recorrida de la planta de inyección. Avisos de seguridad: olor a gas, olor a quemado, humo, sale agua a presión, "
+    "un herido. La uno está en 87 kilos de descarga. En la uno, el rodamiento me dio "
+    "34 grados con la pistola. También la dos está en 1275 psi de descarga, sigue goteando por la empaquetadura, hace "
+    "un golpeteo metálico. La del medio está en 1385 libras de descarga. La tres está parada, en reserva. "
+    "El filtro A me dio dos coma siete de diferencial. El primario me dio dos ocho de diferencial, le saqué foto al "
+    "manómetro. El pulmón está en 3,4 metros."
 )
 
 
@@ -95,8 +102,11 @@ class Transcriptor:
                 decodificar(audio), language="es", task="transcribe", beam_size=self.beam,
                 initial_prompt=PROMPT_PLANTA, condition_on_previous_text=False, vad_filter=False,
                 temperature=0.0)
-            texto = " ".join(s.text.strip() for s in segmentos).strip()
+            crudo = " ".join(s.text.strip() for s in segmentos).strip()
             ms = int((time.monotonic() - t0) * 1000)
+        texto = corregir(crudo)
+        if texto != crudo:
+            log.info("Transcripción con confusiones conocidas corregidas")   # sin el texto: no va a los logs
         return Transcripcion(texto, ms, float(getattr(info, "duration", 0.0)), self.nombre)
 
     async def transcribir(self, audio: bytes) -> Transcripcion:

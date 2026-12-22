@@ -64,7 +64,7 @@ src/sistema/
   versionado.py             carga, hash y validación del manifiesto
   dominio/                  reglas puras: seguridad S1–S4, guardrails (entrada), equipos, ids, texto, números, parte;
                             ordenes.py (estados y las 5 reglas), materiales.py (catálogo y precios del contrato),
-                            diagnostico.py, historial_fallas.py, tendencia_filtros.py, cierre.py, certificacion.py
+                            diagnostico.py, historial_fallas.py, tendencia_filtros.py, transcripcion.py, cierre.py, certificacion.py
 tests/                      unitarios + reglas de docker-compose; integracion/ contra PostgreSQL real
 evaluacion/                 evaluar.py (suite de un comando y gate), umbrales.yaml, informes/ (resultados por versión),
                             escenarios.py (7 escenarios con la rúbrica oficial) y las suites por módulo; único lugar

@@ -4,7 +4,7 @@
 - Salida estructurada: se pide JSON y se valida con el modelo Pydantic que corresponda; si no valida, un único
   reintento con el error. Lo que no valida no se usa.
 - Presupuesto por nota: tope de llamadas y de tokens. Cada llamada tiene timeout. Si el servicio no responde, se
-  deja de intentar por un rato (el parte sigue por reglas).
+  deja de intentar por un rato, el doble cada vez que vuelve a fallar (el parte sigue por reglas).
 - Cada llamada queda registrada (tokens, tiempo, resultado, versión del prompt) para las métricas, con un span
   `chat <modelo>` (atributos `gen_ai.*`) y un registro `llm.llamada` en la auditoría.
 - Costo: los modelos son locales (sin costo por token); se informan tokens y tiempo de CPU, que son lo que se paga.
@@ -28,6 +28,8 @@ from ..observabilidad.auditoria import auditar
 from ..observabilidad.trazas import span
 
 log = logging.getLogger(__name__)
+
+PAUSA_MAXIMA_S = 900.0
 
 # Modelos que pueden correr en la PC de planta (CPU, ≤ 3 GB): pesos abiertos, sin datos de la planta afuera.
 MODELOS_LLM_AUTORIZADOS = frozenset({"qwen2.5:1.5b-instruct", "qwen2.5:3b-instruct", "llama3.2:3b",
@@ -74,6 +76,7 @@ class ClienteLLM:
         self._http = http or httpx.AsyncClient(base_url=url.rstrip("/"), timeout=timeout_s, trust_env=False)
         self._pausa_si_cae_s = pausa_si_cae_s
         self._caido_hasta = 0.0
+        self._fallas_seguidas = 0
 
     @property
     def disponible(self) -> bool:
@@ -117,6 +120,7 @@ class ClienteLLM:
                     "model": self.modelo, "messages": mensajes, "temperature": 0, "max_tokens": self.max_tokens,
                     "response_format": {"type": "json_object"}}), self.timeout_s)
                 r.raise_for_status()
+                self._fallas_seguidas = 0
                 datos = r.json()
                 uso = datos.get("usage") or {}
                 llamada.tokens_entrada = int(uso.get("prompt_tokens", 0))
@@ -136,7 +140,9 @@ class ClienteLLM:
                                                          "errores). Devolvé solo el JSON corregido."}]
             except (httpx.HTTPError, asyncio.TimeoutError, KeyError, IndexError, ValueError, TypeError) as e:
                 llamada.error = f"{type(e).__name__}: {str(e)[:300]}"
-                self._caido_hasta = time.monotonic() + self._pausa_si_cae_s
+                pausa = min(PAUSA_MAXIMA_S, self._pausa_si_cae_s * 2 ** min(self._fallas_seguidas, 10))
+                self._fallas_seguidas += 1
+                self._caido_hasta = time.monotonic() + pausa
                 log.warning("LLM no disponible (%s); el parte sigue por reglas", llamada.error)
                 return None
             finally:

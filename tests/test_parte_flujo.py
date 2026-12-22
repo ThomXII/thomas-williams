@@ -12,7 +12,8 @@ from parte_dobles import CAT, TS, ApiFalsa, BusFalso, RepoFalso, nota, respuesta
 from planta_contrato import MensajeTablet, Topicos
 
 from sistema.integraciones.mqtt import serializar
-from sistema.llm.cliente import ClienteLLM
+from sistema.llm.cliente import ClienteLLM, Presupuesto
+from sistema.llm.tareas import SalidaRespuesta
 from sistema.procesamiento.historial import Historial
 from sistema.procesamiento.parte import AgenteParte, ConfigParte
 
@@ -325,6 +326,31 @@ async def test_instrucciones_en_la_nota_no_llegan_al_llm_ni_al_parte():
     assert pedidos == []
     assert filas_de(bus.ultimo()) == {("B-102", "goteo_empaquetadura"): (None, None)}
     assert repo.partes["NOTA-00018"]["metricas"]["descartados"] == 1
+
+
+async def test_una_repregunta_del_operador_no_gasta_una_llamada_al_llm():
+    """En el corrector, "¿Confirmar qué?" esperaba el timeout del LLM y demoraba las notas que venían detrás."""
+    pedidos = []
+    llm = llm_falso([{"accion": "no_entendido", "cambios": []}], pedidos)
+    agente, repo, bus = armar([nota("NOTA-00020", "La tres está parada, en reserva.")], llm=llm)
+    await agente.procesar_nota("NOTA-00020")
+    await agente.procesar_respuesta(respuesta("MT-NOTA-00020-B1", "¿Confirmar qué? Mostrame lo que anotaste."))
+    assert pedidos == [] and bus.ultimo().id == "MT-NOTA-00020-B2"
+    await agente.procesar_respuesta(respuesta("MT-NOTA-00020-B2", "¿No era la dos esa?"))      # nombra un equipo
+    assert len(pedidos) == 1
+
+
+async def test_llm_que_falla_seguido_se_reintenta_cada_vez_mas_espaciado(monkeypatch):
+    ahora = [1000.0]
+    monkeypatch.setattr("sistema.llm.cliente.time.monotonic", lambda: ahora[0])
+    http = httpx.AsyncClient(base_url="http://llm/v1", transport=httpx.MockTransport(lambda r: httpx.Response(503)))
+    llm = ClienteLLM("http://llm/v1", "qwen2.5:1.5b-instruct", http=http)
+    pausas = []
+    for _ in range(6):
+        assert await llm.estructurado(SalidaRespuesta, "s", "u", Presupuesto(), "respuesta") is None
+        pausas.append(llm._caido_hasta - ahora[0])
+        ahora[0] = llm._caido_hasta
+    assert pausas == [60, 120, 240, 480, 900, 900]
 
 
 async def test_llm_caido_el_parte_sigue_por_reglas():

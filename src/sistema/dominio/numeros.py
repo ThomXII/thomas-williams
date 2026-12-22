@@ -80,6 +80,8 @@ def _entero(toks: list[str], i: int) -> tuple[int, int, bool] | None:
     if j < len(toks) and toks[j] == "mil":
         v = (v if ok else 1) * 1000
         j += 1
+        if j < len(toks) and toks[j].isdigit() and len(toks[j]) == 3:        # "mil 610", como lo escribe el STT
+            return v + int(toks[j]), j + 1, False
         v2, j2, ok2, _ = _grupo(toks, j)
         if ok2:
             v, j = v + v2, j2

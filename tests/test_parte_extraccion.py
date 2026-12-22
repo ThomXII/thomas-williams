@@ -24,7 +24,7 @@ def filas(texto, fotos=None):
     ("ciento doce", 112), ("mil seiscientos cuarenta", 1640), ("cincuenta y un grados", 51), ("veintiún", 21),
     ("uno ocho", 1.8), ("uno coma ocho", 1.8), ("uno con ocho", 1.8), ("uno y medio", 1.5), ("dieciocho", 18),
     ("cinco coma dos", 5.2), ("uno coma cero cinco", 1.05), ("cien", 100), ("dos mil cien", 2100),
-    ("112", 112), ("1.640", 1640), ("1,8", 1.8), ("1.8", 1.8), ("112,5", 112.5), ("1 coma 8", 1.8),
+    ("112", 112), ("1.640", 1640), ("1,8", 1.8), ("1.8", 1.8), ("112,5", 112.5), ("1 coma 8", 1.8), ("mil 610", 1610),
 ])
 def test_numeros_hablados_y_en_cifras(dicho, valor):
     assert numeros_en(marcar_numeros(normalizar_frase(dicho))) == [pytest.approx(valor)]

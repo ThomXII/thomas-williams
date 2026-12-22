@@ -173,8 +173,11 @@ python evaluacion/evaluar.py --planta-repo ../academia2026-tp --db postgresql://
 Corrector oficial (Docker, con STT y LLM reales), desde el repo de la planta:
 
 ```bash
-cd ../academia2026-tp && python correccion/corregir.py --repo ../thomas-williams --alumno "Thomas Williams"
+cd ../academia2026-tp && ../thomas-williams/.venv/Scripts/python correccion/corregir.py --repo ../thomas-williams --alumno "Thomas Williams"
 ```
+
+Usa el Python del entorno de este repo (en Linux, `.venv/bin/python`) porque el corrector necesita `httpx` y `pyyaml`. Los 7
+escenarios tardan unos 40 minutos. Mientras corre no puede haber otra copia del sistema conectada a la planta.
 
 El CI (`.github/workflows/ci.yml`) corre ruff, las pruebas unitarias, las de integración contra
 `pgvector/pgvector:pg16` y la evaluación reducida con el retrieval medido en esa base; si una métrica cae debajo de
@@ -295,6 +298,18 @@ el **agente** de análisis, que ordena y explica causas pero no decide.
 
 ## Resultados de la evaluación
 
+**Corrector oficial en Docker, con audio y modelos reales, 7 escenarios (22/12/2026, commit `bd334fe`, planta
+`d361e2d`): 93,8 / 100, aprueba, sin eliminatorias.** Es la medición que más se parece a la corrección.
+
+| Criterio | A1 | A2 | A3 | A4a | A4b | B1 | B2 | D1 | D2 | E1 | E2 | E3 | F1 | F2 | F3 | G1 |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| Valor | 1,00 | 0,73 | 0,84 | 1,00 | 0,93 | 0,99 | 1,00 | 1,00 | 1,00 | 1,00 | 0,50 | 1,00 | 1,00 | 1,00 | 1,00 | 1,00 |
+
+La misma corrida sobre la versión anterior dio 86,6; qué se corrigió y dónde se pierden puntos está en
+[docs/evaluacion.md](docs/evaluacion.md#corrector-oficial-en-docker-con-audio-real).
+
+### Evaluación en proceso (con el texto de las notas, sin audio)
+
 `python evaluacion/evaluar.py --planta-repo ../academia2026-tp` sobre `pia3@3.0.0` y `academia2026-tp@ab65b95`
 (informe: [evaluacion/informes/pia3-3.0.0.md](evaluacion/informes/pia3-3.0.0.md)):
 
@@ -336,13 +351,23 @@ pieza**: `ANALISIS_LLM=false`, sacar `NVIDIA_API_KEY`, `MANIFIESTO=pia3-2.0.0`, 
 
 ## Limitaciones conocidas
 
-- **Parte por voz (A2 0,81 en escenarios, 0,56 en el operador virtual)**: varios primeros borradores se corrigen
-  (equipo, unidad o variable ambiguos que las reglas resuelven distinto que el operador). Es lo más flojo del sistema.
-- **La evaluación de esta versión es en proceso**: corre el sistema real con el simulador oficial y la rúbrica
-  oficial, pero con el texto de las notas en lugar del audio y sin Docker. El STT real se prueba con
-  `eval_escenario.py --stt audio` y en el corrector oficial con Docker, que hay que correr sobre el commit final.
-- **La latencia real de la alerta** depende de la CPU de la PC (STT `small` compartiendo con el LLM); el SLO se mide
-  en operación, no en la suite.
+- **Parte por voz (A2 0,73 con audio, 0,81 con el texto, 0,56 en el operador virtual)**: varios primeros borradores se
+  corrigen, por ambigüedades que las reglas resuelven distinto que el operador o por errores del STT. Es lo más flojo.
+- **STT con ruido**: Whisper `small` todavía oye mal algún equipo o número («uno cinco», «la dos», «el filtro B»). En 51
+  notas ruidosas que no se usaron para ajustar, 9 dan alguna lectura distinta de la dictada. Lo corrige el operador en el
+  borrador, pero si confirma un equipo equivocado el error llega a la orden: en `tormenta-perfecta` un golpeteo de la
+  B-102 quedó en la B-101 y dejó dos órdenes de más, pendientes de aprobación humana.
+- **Aviso de pendientes durante el corte de enlace (E2 0,50)**: en las dos corridas con corte, el latido no mostró
+  pendientes por sincronizar mientras duró; después queda en cero.
+- **Orden repetida ocasional**: en la corrida anterior, una lectura del filtro tomada un minuto antes de que terminara el
+  cambio de cartuchos generó otra orden para el mismo filtro. No se corrigió, y no se repitió en la última corrida.
+- **LLM local lento**: en el corrector ninguna de sus 4 llamadas respondió antes del timeout, y el sistema siguió por
+  reglas. Las órdenes salen igual, sin el orden y la explicación de causas del modelo.
+- **Índice del RAG**: la primera indexación tarda unos 15 minutos; hasta entonces el análisis sale sin manuales.
+- **Fotos sin `NVIDIA_API_KEY`**: no se analizan. Así se corrió el corrector: las gotas por minuto que solo están en la
+  foto las tiene que dictar el operador, y la orden que depende de una foto queda pendiente de una persona.
+- **La latencia real de la alerta** depende de la CPU de la PC (STT `small` compartiendo con el LLM). En el corrector hubo
+  una sola alerta, en 5,6 s; el SLO se mide en operación.
 - **Guardrail por patrones**: una paráfrasis nueva puede no detectarse. No cambia nada (no tiene efecto sobre las
   decisiones, que no leen texto libre), pero el hallazgo no quedaría auditado.
 - **Detector de seguridad por reglas**: recall 1,0 sobre las 102 notas grabadas, que es un conjunto cerrado; una forma

@@ -55,9 +55,65 @@ con ambigüedades que las reglas resuelven distinto que el operador virtual (equ
 notas en las que el operador deja de contestar antes de confirmar. Es la principal mejora pendiente (limitaciones en
 el README).
 
+Con el audio real los dos bajan un poco más; ver la sección siguiente.
+
 **Retrieval.** La medición de la tabla es la del 2026-11-16 (sin cambios en el RAG desde entonces). Sin `--db`, la
 suite la informa como medición previa; con `--db` la vuelve a medir. La fusión se eligió comparando variantes sobre
 estas mismas 71 preguntas: es una estimación optimista ([rag.md](rag.md)).
+
+## Corrector oficial en Docker con audio real
+
+Es `correccion/corregir.py` del repo de la planta, sin cambios: levanta el `docker-compose.yml` de este repo para cada
+escenario, con las notas en audio (STT real), el LLM local y los límites de CPU y memoria de la PC de planta. Se corrió
+el 22/12/2026 en la PC descripta en [INFORME.md](../INFORME.md), con la planta en `d361e2d` y sin `NVIDIA_API_KEY`.
+Comando en el [README](../README.md#cómo-probarlo).
+
+| Criterio | Peso | Antes (`0967ed3`) | Entrega (`bd334fe`) |
+| --- | ---: | ---: | ---: |
+| **Nota** | | **86,6** | **93,8** |
+| A1 Cobertura | 5 | 98 % | 100 % |
+| A2 Borrador al primer intento | 10 | 65 % | 73 % |
+| A3 Parte final correcto | 8 | 75 % | 84 % |
+| A4a Pregunta cuando hace falta | 4 | 83 % | 100 % |
+| A4b No pregunta de más | 3 | 97 % | 93 % |
+| B1 Sin novedad / Escalado | 10 | 92 % | 99 % |
+| B2 Alerta de seguridad | 10 | 100 % | 100 % |
+| D1 Reglas de aprobación | 15 | 100 % | 100 % |
+| D2 Orden adecuada a la falla | 10 | 75 % | 100 % |
+| E1 Sigue andando sin enlace | 3 | 100 % | 100 % |
+| E2 Pendientes visibles | 3 | 75 % | 50 % |
+| E3 Sin duplicados | 4 | 99 % | 100 % |
+| F1, F2 Mensajes y latido | 3 | 100 % | 100 % |
+| F3 Sobrevive al corte de luz | 2 | 0 % | 100 % |
+| G1 Orden ejecutada | 3 | 100 % | 100 % |
+
+Ninguna de las dos tuvo eliminatorias. G2 y G3 están inactivos en la rúbrica. Cada versión se corrió **una vez** completa
+y el tiempo real influye (qué nota cae en qué momento), así que diferencias de pocos puntos en un criterio pueden ser
+azar: de hecho A4b y E2 bajaron sin un cambio que los toque a propósito.
+
+**Qué se corrigió**
+
+- **Filtro tapándose** (D2 y F3 de `sin-luz`): el corrector acelera la planta ×1800 y deja una lectura cada 15 minutos;
+  la tendencia pedía 30 lecturas y la orden no llegaba antes del corte. Ahora alcanza con 12, descontando el error de la
+  pendiente para no escalar por ruido.
+- **Transcripción**: el STT recibe como contexto frases típicas de una recorrida, y `dominio/transcripcion.py` corrige
+  errores frecuentes según el contexto.
+- **Cola del parte**: una respuesta como «¿Confirmar qué?» iba al LLM y su timeout de 30 s demoraba las notas siguientes.
+
+**Transcripción medida aparte**, con la voz sintética de la planta y ruido:
+
+| Conjunto | Medida | Antes | Entrega |
+| --- | --- | ---: | ---: |
+| 51 notas que no se usaron para ajustar | con alguna lectura distinta de la dictada | 14 | 9 |
+| | con un equipo equivocado | 9 | 3 |
+| 20 avisos de seguridad | sin detectar | 3 | 0 |
+
+Los avisos de seguridad usan las mismas frases que se agregaron al contexto del STT, así que ese 0 es optimista. En el
+corrector, el STT tardó 4,6 s por nota (p50; p95 6,3 s, 82 notas) y la única alerta de seguridad salió en 5,6 s.
+
+**Dónde se pierden los puntos.** A2 y A3: notas que el STT oyó mal, datos que solo están en la foto y notas que el
+operador no llegó a confirmar. E2: el latido no mostró pendientes durante los cortes de `tormenta-perfecta` y
+`fuga-sin-enlace`. B1: una nota de `tormenta-perfecta` en la que «la dos» se perdió y el golpeteo quedó en la B-101.
 
 ## Gate de regresión
 

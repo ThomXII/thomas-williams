@@ -62,6 +62,10 @@ La PC de planta que se modela es más chica: el `docker-compose.yml` limita los 
 7,75 GB en total**, dentro de los 8 GB que pide el enunciado. Las latencias del LLM y del STT dependen de esos límites,
 no de la CPU de desarrollo.
 
+Con esos límites, en el corrector oficial con Docker (22/12/2026, 7 escenarios) el STT tardó 4,6 s por nota (p50; p95
+6,3 s, 82 notas) y la alerta de seguridad salió en 5,6 s. El LLM local no llegó a responder a tiempo en ninguna de sus 4
+llamadas y el sistema siguió por reglas. Resultados en [docs/evaluacion.md](docs/evaluacion.md).
+
 ## 5. Consumo de tokens por tarea y costo
 
 ### Cómo se midió

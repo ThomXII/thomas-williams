@@ -128,7 +128,8 @@ jobs:
       - name: Dependencias con CVE conocidos (pip-audit, todo lo que va en las imágenes)
         run: |
           pip install -e ".[stt,rag,mcp,central]"
-          pip-audit --skip-editable --progress-spinner off
+          # Única excepción, revisada en docs/seguridad.md: Pillow (vía fastembed), sin versión corregida al 2026-12-22.
+          pip-audit --skip-editable --progress-spinner off --ignore-vuln CVE-2026-137940
 
   imagenes:
     runs-on: ubuntu-latest

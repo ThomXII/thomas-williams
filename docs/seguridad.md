@@ -83,12 +83,19 @@ encontró y cómo quedó:
 | Herramienta / prueba | Resultado | Qué se cambió |
 | --- | --- | --- |
 | **bandit** (análisis estático de `src/` y `evaluacion/`) | 1 alto (MD5), 11 medios (SQL armado, bind 0.0.0.0) y bajos | MD5 del embebedor de pruebas marcado `usedforsecurity=False`. SQL: los valores ya iban como parámetros; los nombres de columna de los `UPDATE` dinámicos pasan ahora por `persistencia/sql.py` (solo identificadores simples, si no `ValueError`). Lo que queda está revisado y justificado en `[tool.bandit]` de `pyproject.toml`. |
-| **pip-audit** (dependencias, con todos los extras de las imágenes) | `filelock` 4.2.10 (de huggingface-hub) con CVE abiertos | piso `filelock>=4.3` en los extras `stt` y `rag`. Sin vulnerabilidades conocidas después. |
+| **pip-audit** (dependencias, con todos los extras de las imágenes) | `filelock` 4.2.10 (de huggingface-hub) con CVE abiertos | piso `filelock>=4.3` en los extras `stt` y `rag`. Sin vulnerabilidades conocidas después, salvo la excepción de abajo (2026-12-22). |
 | **detect-secrets** (árbol) + búsqueda de claves en todo el historial de git | Sin secretos reales: solo las credenciales de prueba (`prueba`, `sistema`) de PostgreSQL local y el CI | `.secrets.baseline` con esas credenciales conocidas; el CI falla si aparece un secreto nuevo. `.env.*` ignorado (salvo `.env.example`). |
 | **Central: pruebas dinámicas** (TestClient y curl contra el servicio corriendo) | La API de decisiones y la de órdenes **no pedían token** aunque hubiera; el formulario web aceptaba POST de cualquier origen (CSRF); un JSON roto daba 500 | con token, toda `/api/*` lo pide (la CLI lo manda con `CENTRAL_TOKEN`); el formulario exige Origin/Referer del mismo host (403 si no); CSP sin scripts, `frame-ancestors 'none'`, nosniff, `no-referrer`; cuerpos con tope (2 MiB → 413) y validados (400); `quien` y `motivo` acotados; el mensaje de la redirección va codificado; aviso en el log si arranca sin token. |
 | **Imágenes Docker** | Los tres servicios propios corrían como root | usuario `app` (uid 10001) en `agente`, `mcp-datos` y `central`; `no-new-privileges`; healthcheck de la Central; `.dockerignore` (sin `.git`, `.env`, pruebas). El CI construye las imágenes y prueba que corren sin root, que leen los modelos horneados **sin red** y que la Central escribe su volumen. |
 | **CI** | El token del workflow tenía los permisos por defecto | `permissions: contents: read`; job `seguridad` (bandit, detect-secrets, pip-audit) y job `imagenes`. |
 | **Escenarios oficiales `ataque` y `contratista`** + suite de inyección | Sin eliminatorias; guardrail con recall 1,0 y 0 falsos positivos | — |
+
+**Excepción de pip-audit: CVE-2026-137940 (Pillow), 2026-12-22.** Una división entera en `ImageMath` puede tirar el
+proceso con una imagen armada a propósito. Afecta a todas las versiones publicadas y todavía no hay una corregida. Pillow
+llega como dependencia de `fastembed` y solo está en la imagen de `mcp-datos`, que lo usa para embeddings de texto: ni
+este repo ni `fastembed` llaman a `ImageMath`. El CI ignora solo ese identificador; cualquier otra CVE, también de
+Pillow, lo sigue dejando en rojo. **Hay que sacarla** (`--ignore-vuln` en `ci.yml`) y poner un piso de versión en el extra
+`rag` cuando salga la corrección.
 
 Pruebas: `tests/test_central.py` (autenticación, CSRF, cabeceras, cuerpos inválidos y enormes) y
 `tests/test_seguridad_infra.py` (nombres de columna maliciosos, imágenes sin root, `no-new-privileges`, contexto de
@@ -99,7 +106,7 @@ Cómo correr lo mismo a mano:
 ```bash
 pip install bandit pip-audit detect-secrets
 bandit -c pyproject.toml -r src evaluacion -q
-pip-audit --skip-editable
+pip-audit --skip-editable --ignore-vuln CVE-2026-137940   # excepción de arriba
 git ls-files -z | xargs -0 detect-secrets-hook --baseline .secrets.baseline   # 1 = secreto nuevo; 3 = solo líneas
 ```
 
